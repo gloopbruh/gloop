@@ -75,7 +75,7 @@ def test_wide_tables_split_with_key_columns_repeated():
 
 def test_no_dash_keeps_grammar():
     cases = {
-        "Nothing under Rony right now — your queue's empty.": "Nothing under Rony right now. Your queue's empty.",
+        "Nothing under Nyx right now — your queue's empty.": "Nothing under Nyx right now. Your queue's empty.",
         "Open Mon–Fri, 9–5.": "Open Mon-Fri, 9-5.",
         "— first\n– second": "- first\n- second",
         "Two docs—both new—no code.": "Two docs. Both new. No code.",

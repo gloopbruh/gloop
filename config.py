@@ -26,6 +26,9 @@ class Settings:
     voice_replies: bool = True
     voice_whisper_model: str = "tiny.en"
     voice_claude_model: str = "claude-haiku-4-5"
+    vt_api_key: str = ""               # VirusTotal (free key) for file scanning; empty = local checks only
+    vt_upload: bool = False            # deep scan: upload unknown files to VirusTotal (files become visible to VT researchers)
+    trusted_ids: set[int] = field(default_factory=set)   # anti-nuke never acts on these (plus owner); /trust edits it
     hwid_releases_repo: str = ""       # owner/repo holding HWID Checker latest.json; empty = release watcher off
     hwid_data_dir: Path = Path(os.environ.get("LOCALAPPDATA", "")) / "HWIDChecker"
 
@@ -67,4 +70,7 @@ def load_settings() -> Settings:
         voice_whisper_model=os.getenv("VOICE_WHISPER_MODEL", "").strip() or "tiny.en",
         voice_claude_model=os.getenv("VOICE_CLAUDE_MODEL", "").strip() or "claude-haiku-4-5",
         hwid_releases_repo=os.getenv("HWID_RELEASES_REPO", "").strip(),
+        vt_api_key=os.getenv("VT_API_KEY", "").strip(),
+        vt_upload=os.getenv("VT_UPLOAD", "off").strip().lower() in ("1", "on", "true", "yes"),
+        trusted_ids=_ids(os.getenv("TRUSTED_IDS", "")),
     )

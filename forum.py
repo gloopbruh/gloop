@@ -148,8 +148,8 @@ def tag_map(forum) -> dict[str, object]:
 
 
 async def ensure_layout(guild) -> dict[str, object]:
-    """Create the Knowledge category, one forum per section (with prefix tags) and #hwid-checker if missing.
-    Returns {section_slug: ForumChannel, "hwid": TextChannel}. Needs Manage Channels; skips what it can't make."""
+    """Create the Knowledge category and one forum per section (with prefix tags) if missing.
+    Returns {section_slug: ForumChannel} (+ "hwid" if an old #hwid-checker exists). Needs Manage Channels."""
     out = {}
     cat = discord.utils.get(guild.categories, name=CATEGORY)
     if cat is None:
@@ -163,10 +163,9 @@ async def ensure_layout(guild) -> dict[str, object]:
         if missing:
             await forum.edit(available_tags=list(getattr(forum, "available_tags", []) or []) + missing)
         out[s.slug] = forum
-    hw = discord.utils.get(guild.text_channels, name=HWID_CHANNEL)
-    if hw is None:
-        hw = await guild.create_text_channel(HWID_CHANNEL, category=cat, topic="HWID Checker releases, and post your exports here to get them read.", reason="Gloop")
-    out["hwid"] = hw
+    hw = discord.utils.get(guild.text_channels, name=HWID_CHANNEL)  # older setups; releases now go to #releases
+    if hw is not None:
+        out["hwid"] = hw
     return out
 
 

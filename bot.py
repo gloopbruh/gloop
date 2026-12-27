@@ -5,6 +5,7 @@
 - @Gloop anywhere (or "hey Gloop" in a call) to research and answer, using the forum knowledge base and the web.
 - Slash commands: /search, /solved, /rep, /leaderboard, /about, /hwid, /setup.
 - HWID Checker: reads exports people post, announces new releases.
+- Builds and maintains the whole server (server.py): roles, chats, news, voice, stage, staff, role picker, live news feeds.
 """
 import asyncio
 import json
@@ -19,6 +20,10 @@ import httpx
 
 import forum
 import hwid
+import news
+import scanner
+import security
+import server
 from agent import Agent
 from config import CREDIT, OWNER_HANDLE, OWNER_NAME, load_settings
 from discord_util import send_rich
@@ -43,6 +48,9 @@ intents.members = True            # Developer Portal > Bot > Server Members Inte
 intents.guild_reactions = True
 intents.guild_messages = True
 intents.message_content = True    # Developer Portal > Bot > Message Content Intent must be ON
+intents.moderation = True         # audit-log events for anti-nuke
+intents.invites = True
+intents.auto_moderation_execution = True
 bot = discord.Bot(intents=intents)
 kb = KB(settings.db_path, settings.notes_dir)
 library = Library(kb, settings.guild_id)
@@ -59,6 +67,23 @@ THANKS = {"👍", "🙏", "❤️", "🔥"}
 STATUS_FILE = "status.json"
 processing = [0]
 _tasks: dict[str, asyncio.Task] = {}
+
+
+def trusted(uid: int) -> bool:
+    return uid in settings.trusted_ids or uid in settings.admin_ids or uid == settings.owner_id or uid in {
+        int(x) for x in (kb.get_meta("trusted", "") or "").split(",") if x}
+
+
+async def _mod_log(text):
+    await mod_log(text)
+
+
+guard = security.Guard(bot, settings, kb, _mod_log, trusted)
+_vt_http = httpx.AsyncClient(timeout=90)
+vt = scanner.VirusTotal(_vt_http, settings.vt_api_key) if settings.vt_api_key else None
+# Research channels: risky (not malicious) files are allowed with a warning, people reverse real binaries here.
+RESEARCH_KEYS = {"reversing", "malware-analysis", "exploitation-pwn", "game-modding", "mobile-firmware", "re-help",
+                 "systems-help", "ai-reversing", "prompt-lab", "hardware-id", "writeups", "asm", "osdev-kernel"}
 
 NOTICE = ("🔴 **Recording this call for the forum notes.** Gloop turns what you discuss into threads in **{cat}**, "
           "with credits to whoever said it.\nDon't want to be recorded? React {x} and your voice is dropped (remove it to rejoin).")
@@ -100,6 +125,7 @@ class Session:
         self.notice: discord.Message | None = None
         self.rotator: asyncio.Task | None = None
         self.ending = False
+        self.pinged = False   # "Call Pings" sent for this call
 
     def note_people(self):
         for m in self.channel.members:
@@ -118,7 +144,8 @@ def humans(channel) -> list:
 
 def eligible(channel) -> bool:
     return (isinstance(channel, (discord.VoiceChannel, discord.StageChannel)) and channel.guild.id == settings.guild_id
-            and channel.id not in settings.ignore_channel_ids and channel != channel.guild.afk_channel)
+            and channel.id not in settings.ignore_channel_ids and channel != channel.guild.afk_channel
+            and channel.name not in server.NO_RECORD)
 
 
 def collect_tracks(s: Session, sink: ChunkSink) -> list[tuple]:
@@ -279,18 +306,179 @@ async def on_ready():
         owner = discord.utils.find(lambda m: m.name.lower() == OWNER_HANDLE.lower(), guild.members)
         if owner:
             settings.owner_id = owner.id
-    try:
-        library.attach(await forum.ensure_layout(guild))
-    except discord.Forbidden:
-        log.error("Gloop needs the Manage Channels permission to create the Knowledge forums.")
-    except Exception:
-        log.exception("forum layout")
+    if "views" not in _tasks:
+        bot.add_view(server.RolePicker())  # role buttons keep working after restarts
+        _tasks["views"] = True
+    await build_server(guild)
     if "releases" not in _tasks:
         _tasks["releases"] = asyncio.create_task(watch_releases())
+    if "news" not in _tasks:
+        _tasks["news"] = asyncio.create_task(watch_news())
+    if "phish" not in _tasks:
+        _tasks["phish"] = asyncio.create_task(watch_phish())
     for ch in guild.voice_channels:
         if eligible(ch) and humans(ch):
             await start_session(ch)
             break
+
+
+CHANNELS: dict[str, object] = {}
+
+
+async def build_server(guild, report: bool = False) -> str:
+    """Build or repair the whole server (idempotent). Tells the owner if Gloop lacks permissions."""
+    missing = server.missing_permissions(guild.me)
+    if missing:
+        msg = (f"Gloop needs more permissions to build the server ({', '.join(missing)}). "
+               f"Re-invite it with this link (same bot, Administrator): {server.invite_url(bot.user.id)}")
+        log.error(msg)
+        owner = guild.get_member(settings.owner_id) if settings.owner_id else None
+        if owner and kb.get_meta("perm_dm_sent") != ",".join(missing):
+            try:
+                await owner.send(msg)
+                kb.set_meta("perm_dm_sent", ",".join(missing))
+            except discord.DiscordException:
+                pass
+    b = server.Builder(guild, kb)
+    try:
+        CHANNELS.update(await b.build())
+        library.attach(await forum.ensure_layout(guild))
+        library.hwid_channel = CHANNELS.get("tool-releases") or library.hwid_channel
+        for s in forum.SECTION_SLUGS:
+            if not kb.get_meta(f"index:{s}"):
+                await library.refresh_index(s)
+        made = await guard.ensure_automod(guild, CHANNELS.get("mod-log"))
+        if made:
+            b.made += made
+        await guard.load_invites(guild)
+    except Exception:
+        log.exception("server build")
+    log.info("Server build: %s", b.report().replace("\n", " "))
+    return b.report()
+
+
+async def mod_log(text: str):
+    ch = CHANNELS.get("mod-log")
+    if ch is not None:
+        try:
+            await ch.send(text, allowed_mentions=discord.AllowedMentions.none())
+        except discord.DiscordException:
+            pass
+
+
+async def watch_phish():
+    """Hourly: refresh the scam-domain lists."""
+    async with httpx.AsyncClient(timeout=40) as http:
+        while True:
+            await guard.phish.refresh(http)
+            await asyncio.sleep(3600)
+
+
+async def audit(text: str):
+    ch = CHANNELS.get("audit-log")
+    if ch is not None:
+        try:
+            await ch.send(text[:1900], allowed_mentions=discord.AllowedMentions.none())
+        except discord.DiscordException:
+            pass
+
+
+@bot.event
+async def on_raw_audit_log_entry(payload):
+    if payload.guild_id == settings.guild_id:
+        try:
+            await guard.on_audit(payload)
+        except Exception:
+            log.exception("anti-nuke")
+
+
+@bot.event
+async def on_message_delete(message):
+    if message.guild and message.guild.id == settings.guild_id and not message.author.bot:
+        await audit(f"🗑️ Message by {message.author.mention} deleted in {message.channel.mention}:\n>>> {message.content[:1500] or '(no text)'}"
+                    + "".join(f"\n📎 {a.filename}" for a in message.attachments))
+
+
+@bot.event
+async def on_message_edit(before, after):
+    if after.guild and after.guild.id == settings.guild_id and not after.author.bot and before.content != after.content:
+        await audit(f"✏️ {after.author.mention} edited in {after.channel.mention} ({after.jump_url}):\n**Before:** {before.content[:800]}\n**After:** {after.content[:800]}")
+        try:
+            await guard.on_message(after)
+        except Exception:
+            log.exception("guard edit")
+
+
+@bot.event
+async def on_member_update(before, after):
+    if after.guild.id != settings.guild_id or before.roles == after.roles:
+        return
+    added = [r.name for r in after.roles if r not in before.roles]
+    removed = [r.name for r in before.roles if r not in after.roles]
+    await audit(f"🎭 {after.mention} roles" + (f" +{', '.join(added)}" if added else "") + (f" -{', '.join(removed)}" if removed else ""))
+
+
+@bot.event
+async def on_member_ban(guild, user):
+    if guild.id == settings.guild_id:
+        await mod_log(f"🔨 **{user}** was banned.")
+
+
+@bot.event
+async def on_auto_moderation_action_execution(payload):
+    pass  # AutoMod already posts its own alert into #mod-log
+
+
+@bot.event
+async def on_member_join(member):
+    if member.guild.id != settings.guild_id or member.bot:
+        return
+    await guard.on_join(member)
+    if guard.raid.active() and member.guild.get_member(member.id) is None:
+        return
+    role = discord.utils.get(member.guild.roles, name="Member")
+    if role:
+        try:
+            await member.add_roles(role, reason="New member")
+        except discord.DiscordException:
+            pass
+    gen = CHANNELS.get("general")
+    if gen is not None:
+        roles_ch = CHANNELS.get("roles")
+        await gen.send(server.welcome_member_text(member, getattr(roles_ch, "id", None)), allowed_mentions=discord.AllowedMentions(users=True))
+    await mod_log(f"📥 {member.mention} joined (account made {member.created_at:%Y-%m-%d}).")
+
+
+@bot.event
+async def on_member_remove(member):
+    if member.guild.id == settings.guild_id:
+        await mod_log(f"📤 **{member}** left.")
+
+
+async def ping_call(s: Session):
+    """Second person joined a recorded call: ping 'Call Pings' once in #general."""
+    if s.pinged or len(humans(s.channel)) < 2:
+        return
+    s.pinged = True
+    role = discord.utils.get(s.channel.guild.roles, name="Call Pings")
+    gen = CHANNELS.get("general")
+    if role and gen is not None:
+        await gen.send(f"🎙️ {role.mention} a call is going in {s.channel.mention}. Hop in.", allowed_mentions=discord.AllowedMentions(roles=[role]))
+
+
+async def watch_news():
+    """Every 20 minutes: post new items from the news feeds."""
+    async with httpx.AsyncClient(timeout=25) as http:
+        while True:
+            first = not kb.get_meta("news_started")
+            try:
+                n = await news.run_once(http, kb, CHANNELS, first_run=first)
+                kb.set_meta("news_started", "1")
+                if n:
+                    log.info("news: posted %s item(s)", n)
+            except Exception:
+                log.exception("news")
+            await asyncio.sleep(1200)
 
 
 @bot.event
@@ -310,6 +498,7 @@ async def on_voice_state_update(member, before, after):
     s = sessions.get(member.guild.id)
     if s and after.channel == s.channel:
         s.people[member.id] = member.display_name
+        await ping_call(s)
     if s and before.channel == s.channel and after.channel != s.channel and not humans(s.channel):
         await end_session(s)
         return
@@ -391,6 +580,10 @@ async def on_message(message: discord.Message):
     if message.author.bot or not message.guild or message.guild.id != settings.guild_id:
         return
     try:
+        if await guard.on_message(message):
+            return
+        if message.attachments and await scan_files(message):
+            return
         m = VOICE_CMD.match((message.content or "").strip())
         if m and bot.user in message.mentions and agent.is_admin(message.author):
             await set_voice(m.group(1).lower() == "on")
@@ -401,6 +594,95 @@ async def on_message(message: discord.Message):
         await agent.handle(message)
     except Exception:
         log.exception("on_message")
+
+
+def _channel_key(channel) -> str:
+    ch = getattr(channel, "parent", None) or channel
+    return next((k for k, v in CHANNELS.items() if getattr(v, "id", None) == ch.id), "")
+
+
+REUPLOAD_MAX = 25 * 1024 * 1024   # bot upload limit on a non-boosted server
+
+
+def _needs_scan(a) -> bool:
+    media = (a.content_type or "").startswith(("image/", "video/", "audio/"))
+    disguised = a.filename.lower().endswith(tuple("." + e for e in scanner.EXEC_EXT | scanner.SCRIPT_EXT))
+    return a.size <= scanner.MAX_DOWNLOAD and (not media or disguised or a.size > 20_000_000)
+
+
+async def scan_files(message) -> bool:
+    """Quarantine: pull the upload, scan it, re-post only if safe. True = handled (original removed)."""
+    todo = [a for a in message.attachments if _needs_scan(a)]
+    if not todo:
+        return False
+    research = _channel_key(message.channel) in RESEARCH_KEYS
+    held = all(a.size <= REUPLOAD_MAX for a in message.attachments)
+    files = []
+    try:
+        files = [(a, await a.read()) for a in message.attachments]
+    except Exception:
+        log.exception("download attachments")
+        return False
+    text_ext = (".txt", ".json", ".csv", ".md", ".log", ".xml", ".yaml", ".yml", ".ini", ".c", ".cpp", ".h", ".rs", ".asm", ".py")
+    if all(a.filename.lower().endswith(text_ext) and a.size < 2_000_000 for a in todo) and \
+            all(scanner.inspect(a.filename, d).verdict == "clean" for a, d in files if a in todo):
+        return False  # plain text that really is text: no hold, HWID exports and code get read right away
+    placeholder = None
+    if held:
+        try:
+            await message.delete()
+            names = ", ".join(f"`{a.filename}`" for a in todo)
+            wait = "up to 3 minutes" if vt and settings.vt_upload else "a few seconds"
+            placeholder = await message.channel.send(f"🔍 Scanning {names} from {message.author.mention} for malware ({wait}). It comes back here once it's safe.",
+                                                     allowed_mentions=discord.AllowedMentions.none())
+        except discord.DiscordException:
+            held = False  # can't delete (missing Manage Messages): fall back to scanning in place
+    results = []
+    for a, data in files:
+        if a in todo:
+            try:
+                results.append((a, await scanner.scan(a.filename, data, vt=vt, deep=settings.vt_upload)))
+            except Exception:
+                log.exception("scan %s", a.filename)
+    bad = [r for _, r in results if r.verdict == "malicious" or (r.verdict == "risky" and not research)]
+    risky = [r for _, r in results if r.verdict == "risky" and research]
+    if bad:
+        text = "\n\n".join(scanner.report(r, message.author.mention, True) for r in bad)
+        if not held:
+            try:
+                await message.delete()
+            except discord.DiscordException:
+                pass
+        if placeholder:
+            await placeholder.edit(content=text[:1990])
+        else:
+            await message.channel.send(text[:1990], allowed_mentions=discord.AllowedMentions.none())
+        if any(r.verdict == "malicious" for r in bad):
+            try:
+                await message.author.timeout_for(security.SCAM_TIMEOUT, reason="Gloop: posted malware")
+            except discord.DiscordException:
+                pass
+        await mod_log(text[:1800] + f"\nChannel: {message.channel.mention}")
+        return True
+    note = "\n".join(scanner.report(r, message.author.mention, False) for r in risky)
+    if risky:
+        note += "\n-# Allowed here because this is a research channel. Only open it in a VM."
+    if not held:
+        if note:
+            await message.reply(note[:1990], mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        return False
+    ok = "✅ Scanned clean" + (" (local checks + VirusTotal)" if vt else " (local checks)")
+    head = f"📎 **{message.author.display_name}** ({message.author.mention}):\n{message.content}"[:1500]
+    body = f"{head}\n-# {ok}" + (f"\n{note}" if note else "")
+    import io
+    await message.channel.send(body[:1990], files=[discord.File(io.BytesIO(d), filename=a.filename, spoiler=a.is_spoiler()) for a, d in files],
+                               allowed_mentions=discord.AllowedMentions.none())
+    if placeholder:
+        try:
+            await placeholder.delete()
+        except discord.DiscordException:
+            pass
+    return True
 
 
 async def auto_read_hwid(message) -> bool:
@@ -505,17 +787,65 @@ async def cmd_hwid_history(ctx):
     await ctx.respond(hwid.history_text(hwid.local_history(settings.hwid_data_dir)), ephemeral=True)
 
 
-@bot.slash_command(name="setup", description="Create or repair the Knowledge forums and indexes (admins)", guild_ids=GUILDS)
+@bot.slash_command(name="setup", description="Build or repair the whole server: roles, channels, voice, news, forums (admins)", guild_ids=GUILDS)
 async def cmd_setup(ctx):
     if not agent.is_admin(ctx.author) and not ctx.author.guild_permissions.manage_guild:
         return await ctx.respond("Admins only.", ephemeral=True)
     await ctx.defer(ephemeral=True)
-    library.attach(await forum.ensure_layout(ctx.guild))
+    report = await build_server(ctx.guild)
     for s in forum.SECTION_SLUGS:
         await library.refresh_index(s)
-    await ctx.respond(f"✅ {len(library.forums)} forums ready in **{forum.CATEGORY}**, Useful Threads indexes updated.", ephemeral=True)
+    await ctx.respond(f"{report}\n{len(library.forums)} Knowledge forums ready.", ephemeral=True)
 
 
 if __name__ == "__main__":
     _lock = single_instance()
     bot.run(settings.token)
+
+
+sec_cmd = bot.create_group("security", "Server security (staff)", guild_ids=GUILDS)
+
+
+def _staff(user) -> bool:
+    return agent.is_admin(user) or getattr(user, "guild_permissions", None) and user.guild_permissions.manage_guild
+
+
+@sec_cmd.command(name="audit", description="Check the server's security settings")
+async def cmd_sec_audit(ctx):
+    if not _staff(ctx.author):
+        return await ctx.respond("Staff only.", ephemeral=True)
+    lines = security.audit_report(ctx.guild)
+    lines.append(f"{'✅' if vt else '⚠️'} File scanning: local checks" + (" + VirusTotal" + (" deep scan" if settings.vt_upload else " hash lookup") if vt else " only (add VT_API_KEY for VirusTotal)"))
+    lines.append(f"✅ Scam domains loaded: {len(guard.phish.domains):,}")
+    lines.append(("🚨 Raid lockdown ACTIVE" if guard.raid.active() else "✅ No raid lockdown"))
+    await ctx.respond("**Security audit**\n" + "\n".join(lines), ephemeral=True)
+
+
+@sec_cmd.command(name="lockdown", description="Lock the server now: pause invites, max verification, kick new accounts")
+async def cmd_lockdown(ctx):
+    if not _staff(ctx.author):
+        return await ctx.respond("Staff only.", ephemeral=True)
+    await ctx.defer(ephemeral=True)
+    await guard.lockdown(ctx.guild, f"manual, by {ctx.author}")
+    await ctx.respond("🔒 Locked down. /security unlock to lift it.", ephemeral=True)
+
+
+@sec_cmd.command(name="unlock", description="Lift a raid lockdown")
+async def cmd_unlock(ctx):
+    if not _staff(ctx.author):
+        return await ctx.respond("Staff only.", ephemeral=True)
+    await ctx.defer(ephemeral=True)
+    if not guard.raid.locked_until:
+        guard.raid.locked_until = 1  # lets unlock() restore invites even after a restart
+    await guard.unlock(ctx.guild)
+    await ctx.respond("🔓 Unlocked.", ephemeral=True)
+
+
+@sec_cmd.command(name="trust", description="Owner: let a member do admin actions without anti-nuke stepping in")
+async def cmd_trust(ctx, member: discord.Member, trust: bool = True):
+    if ctx.author.id not in (ctx.guild.owner_id, settings.owner_id):
+        return await ctx.respond("Only the server owner can change who is trusted.", ephemeral=True)
+    ids = {x for x in (kb.get_meta("trusted", "") or "").split(",") if x}
+    (ids.add if trust else ids.discard)(str(member.id))
+    kb.set_meta("trusted", ",".join(sorted(ids)))
+    await ctx.respond(f"{'✅ Trusted' if trust else '❎ No longer trusted'}: {member.mention}", ephemeral=True)
