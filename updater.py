@@ -39,7 +39,8 @@ def update_waiting() -> bool:
         return False
     _, local = git("rev-parse", "HEAD")
     code, remote = git("rev-parse", "@{u}")
-    return code == 0 and local != remote
+    # Only when GitHub is ahead (a local commit not pushed yet must not trigger endless "updates").
+    return code == 0 and local != remote and git("merge-base", "--is-ancestor", "HEAD", "@{u}")[0] == 0
 
 
 def listener_changed() -> bool:

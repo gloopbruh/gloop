@@ -28,6 +28,9 @@ def test_update_detection_and_pull(tmp_path, monkeypatch):
     assert U.update_waiting() is True
     assert U.apply_update() is True
     assert (local / "a.txt").read_text() == "2" and U.update_waiting() is False
+    run("config", "user.email", "t@t", cwd=local); run("config", "user.name", "t", cwd=local)
+    (local / "b.txt").write_text("local"); run("add", ".", cwd=local); run("commit", "-qm", "local only", cwd=local)
+    assert U.update_waiting() is False      # ahead of GitHub (not pushed yet): no update loop
 
 
 def test_change_outside_the_bot_folder_does_not_restart(tmp_path, monkeypatch):
