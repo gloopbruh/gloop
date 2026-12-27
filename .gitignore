@@ -1,0 +1,10 @@
+.env
+.venv/
+data/
+status.json*
+*.log
+*.lock
+__pycache__/
+*.pyc
+.pytest_cache/
+*.wav
