@@ -40,6 +40,11 @@ log = logging.getLogger("gloop")
 logging.getLogger("discord.voice").setLevel(logging.WARNING)
 settings = load_settings()
 settings.data_dir.mkdir(parents=True, exist_ok=True)
+try:
+    from updater import ensure_autostart
+    ensure_autostart()  # start with Windows; no need to run autostart.bat
+except Exception as e:
+    logging.getLogger("gloop").warning("autostart: %s", e)
 
 intents = discord.Intents.none()
 intents.guilds = True
@@ -334,13 +339,16 @@ async def build_server(guild, report: bool = False) -> str:
         msg = (f"Gloop needs more permissions to build the server ({', '.join(missing)}). "
                f"Re-invite it with this link (same bot, Administrator): {server.invite_url(bot.user.id)}")
         log.error(msg)
-        owner = guild.get_member(settings.owner_id) if settings.owner_id else None
+        owner = (guild.get_member(settings.owner_id) if settings.owner_id else None) or guild.owner
         if owner and kb.get_meta("perm_dm_sent") != ",".join(missing):
             try:
-                await owner.send(msg)
+                await owner.send(msg + "\nOne click: open the link, pick this server, press Authorize. "
+                                       "Gloop builds the server the moment the permission lands.")
                 kb.set_meta("perm_dm_sent", ",".join(missing))
             except discord.DiscordException:
                 pass
+        # Never half-build: without Manage Roles the verification gate could hide channels from everyone.
+        return f"Not built yet. Gloop is missing: {', '.join(missing)}. Re-invite link: {server.invite_url(bot.user.id)}"
     b = server.Builder(guild, kb, library)
     try:
         CHANNELS.update(await b.build(settings.verify_min_age_days, settings.verify_kick_hours))
@@ -380,6 +388,23 @@ async def audit(text: str):
     if ch is not None:
         try:
             await ch.send(text[:1900], allowed_mentions=discord.AllowedMentions.none())
+        except discord.DiscordException:
+            pass
+
+
+@bot.event
+async def on_guild_role_update(before, after):
+    """Owner re-authorized Gloop with more permissions: build right away, no /setup needed."""
+    g = after.guild
+    if g.id != settings.guild_id or after not in g.me.roles or before.permissions == after.permissions:
+        return
+    if not server.missing_permissions(g.me):
+        log.info("permissions granted, building the server")
+        report = await build_server(g)
+        try:
+            owner = (g.get_member(settings.owner_id) if settings.owner_id else None) or g.owner
+            if owner:
+                await owner.send(f"Permissions received. Server built.\n{report}"[:1990])
         except discord.DiscordException:
             pass
 

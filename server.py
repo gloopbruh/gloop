@@ -493,6 +493,8 @@ class Builder:
         await self.settings(chans)
         if "server settings" in self.made:
             chans = await self.channels(roles)   # Community just turned on: forums and announcement channels now allowed
+        if migrate and VERIFIED not in roles:
+            migrate = False  # role creation failed: don't lock anyone out or clean up; retry next start
         if migrate:
             await self.grant_verified(roles)
             await self.cleanup()

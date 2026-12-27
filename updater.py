@@ -85,7 +85,23 @@ def apply_update() -> bool:
     return True
 
 
+def ensure_autostart():
+    """Windows: put Gloop in the Startup folder once, so it starts with the PC (replaces running autostart.bat)."""
+    if sys.platform != "win32":
+        return
+    import os
+    startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    if not startup.is_dir() or (startup / "Gloop.lnk").exists() or (startup / "Gloop.cmd").exists():
+        return
+    try:
+        (startup / "Gloop.cmd").write_text(f'@echo off\r\ncd /d "{HERE}"\r\nstart "Gloop" /min "{HERE / "start.bat"}"\r\n')
+        log.info("added Gloop to Windows startup")
+    except OSError as e:
+        log.warning("could not add Gloop to startup: %s", e)
+
+
 def main():
+    ensure_autostart()
     repo = is_repo()
     if not repo:
         log.warning("not a git repo: auto-update off, just keeping Gloop running")

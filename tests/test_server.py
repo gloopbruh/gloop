@@ -276,3 +276,17 @@ def test_verify_view_and_modal():
     view, modal = asyncio.run(make())
     assert view.children[0].custom_id == "gloop:verify" and view.timeout is None
     assert "ABCDE" in modal.children[0].label
+
+
+def test_no_cleanup_or_lockout_when_roles_cannot_be_made(tmp_path):
+    g = Guild()
+
+    async def no_roles(name, **kw):
+        raise discord.Forbidden(NS(status=403, reason="no"), "Manage Roles missing")
+    g.create_role = no_roles
+    k = kb_of(tmp_path)
+    old = asyncio.run(Guild.create_category(g, "🧠 Research Chat"))
+    g._add("ctf", "text", old, {})
+    build(g, k)
+    assert "ctf" in {c.name for c in g.channels}            # nothing deleted
+    assert k.get_meta("layout_version") is None or k.get_meta("layout_version") in ("", "0")

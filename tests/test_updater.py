@@ -47,3 +47,16 @@ def test_change_outside_the_bot_folder_does_not_restart(tmp_path, monkeypatch):
     assert U.update_waiting() and not U.listener_changed()
     (origin / "listener" / "bot.py").write_text("2"); run("commit", "-qam", "listener", cwd=origin)
     assert U.update_waiting() and U.listener_changed()
+
+
+def test_autostart_writes_startup_entry_once(tmp_path, monkeypatch):
+    startup = tmp_path / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
+    startup.mkdir(parents=True)
+    monkeypatch.setattr(U.sys, "platform", "win32")
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    U.ensure_autostart()
+    cmd = (startup / "Gloop.cmd").read_text()
+    assert "start.bat" in cmd and str(U.HERE) in cmd
+    (startup / "Gloop.cmd").write_text("custom")
+    U.ensure_autostart()
+    assert (startup / "Gloop.cmd").read_text() == "custom"       # never overwritten
