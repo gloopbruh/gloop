@@ -38,7 +38,7 @@ class Library:
             if thread is not None:
                 await forum.post_update(thread, msgs)
                 self.kb.append(existing.id, forum.plain_text(msgs), speakers)
-                await self.refresh_index(existing.section)
+                await self.refresh_index()
                 return self.link(existing.discord_id)
         msgs = forum.render_topic(topic, day, mentions)
         title = forum.thread_title(topic["prefix"], topic["title"])
@@ -48,9 +48,9 @@ class Library:
         if target is None:
             log.warning("no forum for %s; saved to the knowledge base only", topic["section"])
             return f"(saved locally as #{rec.id}; forum channels aren't set up)"
-        thread = await forum.post_thread(target, title, msgs, [topic["prefix"], *extra_prefixes])
+        thread = await forum.post_thread(target, title, msgs, [forum.section_tag(topic["section"]), topic["prefix"], *extra_prefixes])
         self.kb.set_discord_id(rec.id, thread.id)
-        await self.refresh_index(topic["section"])
+        await self.refresh_index()
         return self.link(thread.id)
 
     async def _thread(self, discord_id: int):
@@ -63,14 +63,14 @@ class Library:
         except Exception:
             return None
 
-    async def refresh_index(self, section: str):
-        """Create or edit the pinned 'Useful Threads' post of one section."""
-        f = self.forums.get(section)
+    async def refresh_index(self, section: str | None = None):
+        """Create or edit the one pinned index post of the knowledge base (forums allow one pinned post)."""
+        f = next(iter(self.forums.values()), None)
         if f is None:
             return
         async with self._index_lock:
-            text = forum.index_text(forum.section_of(section), self.kb.in_section(section), self.guild_id)
-            key = f"index:{section}"
+            text = forum.index_text(self.kb.recent(300) if hasattr(self.kb, "recent") else [], self.guild_id)
+            key = "index:kb"
             tid = int(self.kb.get_meta(key, "0") or 0)
             try:
                 thread = await self._thread(tid) if tid else None
@@ -78,22 +78,31 @@ class Library:
                     starter = await thread.fetch_message(thread.id)
                     await starter.edit(content=text)
                     return
-                created = await f.create_thread(name=f"📌 Useful Threads · {forum.section_of(section).name}"[:100], content=text,
-                                                allowed_mentions=discord.AllowedMentions.none())
+                created = await f.create_thread(name="Index", content=text, allowed_mentions=discord.AllowedMentions.none())
                 thread = getattr(created, "thread", created)
                 self.kb.set_meta(key, str(thread.id))
                 try:
                     await thread.edit(pinned=True)
                 except discord.DiscordException:
-                    pass  # pinning needs Manage Threads; the index still works unpinned
+                    pass
             except Exception as e:
-                log.warning("index %s: %s", section, e)
+                log.warning("index: %s", e)
+
+    async def republish(self, t) -> bool:
+        """Re-post a stored thread into the knowledge-base forum (used when an old layout forum is removed)."""
+        f = self.forums.get(t.section) or next(iter(self.forums.values()), None)
+        if f is None:
+            return False
+        msgs = forum.pack([t.body.strip() or t.summary or t.title, forum.FOOTER])
+        thread = await forum.post_thread(f, forum.thread_title(t.prefix, t.title), msgs, [forum.section_tag(t.section), t.prefix])
+        self.kb.set_discord_id(t.id, thread.id)
+        return True
 
     def search_text(self, query: str, section: str | None = None, prefix: str | None = None, limit: int = 8) -> str:
         hits = self.kb.search(query, section, prefix, limit)
         if not hits:
             return "No threads found."
         return "\n".join(
-            f"- **{t.label}** ({forum.section_of(t.section).name})" + (" ✅" if t.solved else "")
+            f"- **{t.label}** ({forum.section_of(t.section).name})" + (" (solved)" if t.solved else "")
             + (f" · {self.link(t.discord_id)}" if t.discord_id else f" · #{t.id}") + (f"\n  {t.summary[:160]}" if t.summary else "")
             for t in hits)

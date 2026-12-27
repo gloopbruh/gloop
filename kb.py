@@ -75,6 +75,10 @@ class KB:
         self.db = sqlite3.connect(str(db_path), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        from forum import OLD_SECTIONS  # first layout's section slugs -> current ones
+        for old, new in OLD_SECTIONS.items():
+            self.db.execute("UPDATE threads SET section = ? WHERE section = ?", (new, old))
+        self.db.commit()
 
     # ---------- threads ----------
     def add(self, section: str, prefix: str, title: str, summary: str, body: str, speakers: str = "",

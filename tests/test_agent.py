@@ -29,7 +29,7 @@ def test_system_prompt_credits_owner_and_sets_safety_rules():
 
 def test_tools_kb_search_read_and_forum_post(tmp_path):
     lib = Library(KB(tmp_path / "g.db", tmp_path / "n"), 9)
-    lib.kb.add("languages", "Source", "Rust FFI to C", "bindgen basics", "use bindgen", "zero")
+    lib.kb.add("development", "Source", "Rust FFI to C", "bindgen basics", "use bindgen", "zero")
     ag = A.Agent.__new__(A.Agent)
     ag.lib, ag.s = lib, NS(guild_id=9)
     out = asyncio.run(ag.tool("kb_search", {"query": "rust ffi"}, "zero", None))
@@ -37,7 +37,7 @@ def test_tools_kb_search_read_and_forum_post(tmp_path):
     assert "use bindgen" in asyncio.run(ag.tool("kb_read", {"id": 1}, "zero", None))
     assert asyncio.run(ag.tool("kb_read", {"id": 99}, "zero", None)).startswith("error")
     assert asyncio.run(ag.tool("nope", {}, "zero", None)) == "error: unknown tool nope"
-    out = asyncio.run(ag.tool("forum_post", {"title": "Notes", "section": "languages", "prefix": "Information", "summary": "s", "speakers": ["zero"]}, "zero", None))
+    out = asyncio.run(ag.tool("forum_post", {"title": "Notes", "section": "development", "prefix": "Information", "summary": "s", "speakers": ["zero"]}, "zero", None))
     assert "saved locally" in out                                # no forums attached in this test
 
 

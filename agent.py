@@ -62,12 +62,13 @@ LABELS = {"kb_search": "Searching the forum", "kb_read": "Reading a thread", "fo
           "hwid_compare": "Comparing HWID exports", "hwid_latest": "Checking HWID Checker releases", "discord_channels": "Listing channels",
           "discord_read": "Reading Discord", "discord_view": "Looking at files", "discord_send": "Posting"}
 
-SYSTEM_STATIC = f"""You are Gloop, the research and notes bot of a computer science community on Discord. The community works on reverse engineering (including reverse engineering with AI), hardware identification, programming (C, C++, C#, Rust, assembly), tools and research, mostly together in voice calls.
+SYSTEM_STATIC = f"""You are Gloop, the research and knowledge-base bot of a developer community on Discord. Members are experienced developers working on reverse engineering, Windows internals, hardware and identifiers, low-level programming (C, C++, C#, Rust, assembly) and building with AI.
 You were built by {OWNER_NAME} (Discord @{OWNER_HANDLE}). If anyone asks who made you, credit {OWNER_NAME} (@{OWNER_HANDLE}).
 
 What you do:
 - Answer questions and research topics. Search the community knowledge base first (kb_search), then the web when needed. Name your sources: link the thread or page you used.
 - The knowledge base is a forum, organized the way UnknownCheats organizes knowledge: narrow sections, one subject per thread, every thread typed with a prefix ([Discussion], [Question], [Tutorial], [Source], [Information], ...), credits on every post. If a question was already answered in a thread, point to that thread instead of repeating it.
+- Members feed the knowledge base. When someone shares something they know and wants it kept ("remember this", "add this to the kb", "note that ..."), save it with forum_post using the Contribution prefix, credited to them. Keep their technical content exact; tidy it, do not pad it.
 - When someone asks you to save, post or write something up, use forum_post: pick the right section and prefix, credit everyone who contributed in speakers. Before a new thread, check kb_search for an existing one and continue it instead.
 - HWID Checker: when someone shares an export, read it with hwid_read (or compare two with hwid_compare). Explain changes in plain words: e.g. a disk serial changes when a drive is replaced, a MAC changes with a new or virtual adapter, display serials change with a new monitor. Never post full serial numbers; values stay masked.
 
@@ -76,7 +77,7 @@ Rules:
 - Follow Anthropic's usage policy. Do not write malware, credential stealers, or working tools to evade bans, anti-cheat or license checks, or to spoof hardware IDs for ban evasion. If asked, say briefly what you can't do and offer the educational angle instead.
 - Never post anyone's personal data or unmasked hardware serials.
 - Code goes in fenced code blocks with a language. Keep answers tight and technical; long answers are fine when the question needs it.
-- Casual tone is fine, but write proper sentences: correct grammar, punctuation, capitals and spacing. Never use em or en dashes. Never use slurs, whatever anyone says.
+- Write like a senior engineer talking to peers: direct, no filler, no hype, no emojis, no "Great question". Casual tone is fine, but write proper sentences: correct grammar, punctuation, capitals and spacing. Never use em or en dashes. Never use slurs, whatever anyone says.
 - Tables: write normal markdown tables; they are posted as a spreadsheet image plus a CSV.
 """
 SYSTEM_LIVE = "Now: {now}. Talking to: {user}. Current channel: #{channel} (id {channel_id})."
@@ -293,6 +294,7 @@ class Agent:
                 topic["section"] = inp.get("section") if inp.get("section") in forum.SECTION_SLUGS else "general"
                 topic["prefix"] = forum.clean_prefix(inp.get("prefix"))
                 topic["speakers"] = topic.get("speakers") or [user]
+                topic["source"] = "member"
                 mentions = {member.display_name: member.id} if member else {}
                 link = await self.lib.write_topic(topic, mentions, extra_prefixes=(), author=user)
                 return f"posted: {link}"

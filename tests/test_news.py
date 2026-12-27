@@ -23,7 +23,7 @@ def test_parse_rss_and_atom():
 
 def test_post_text_is_clean():
     t = news.post_text(news.Feed("Ex", "u", "security-news"), news.parse(RSS)[0])
-    assert t.startswith("📰 **New bug class in parsers**") and "A long write-up about parsers." in t and "<p>" not in t
+    assert t.startswith("**New bug class in parsers**") and "A long write-up about parsers." in t and "<p>" not in t
     assert "https://ex.com/a" in t and t.endswith("-# Ex")
 
 

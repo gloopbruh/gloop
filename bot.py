@@ -5,7 +5,7 @@
 - @Gloop anywhere (or "hey Gloop" in a call) to research and answer, using the forum knowledge base and the web.
 - Slash commands: /search, /solved, /rep, /leaderboard, /about, /hwid, /setup.
 - HWID Checker: reads exports people post, announces new releases.
-- Builds and maintains the whole server (server.py): roles, chats, news, voice, stage, staff, role picker, live news feeds.
+- Builds and maintains the server (server.py): lean layout, verification gate, rules, news feed, security.
 """
 import asyncio
 import json
@@ -82,13 +82,13 @@ guard = security.Guard(bot, settings, kb, _mod_log, trusted)
 _vt_http = httpx.AsyncClient(timeout=90)
 vt = scanner.VirusTotal(_vt_http, settings.vt_api_key) if settings.vt_api_key else None
 # Research channels: risky (not malicious) files are allowed with a warning, people reverse real binaries here.
-RESEARCH_KEYS = {"reversing", "malware-analysis", "exploitation-pwn", "game-modding", "mobile-firmware", "re-help",
+RESEARCH_KEYS = {"reverse-engineering", "windows-internals", "hardware", "programming", "ai-development", "help", "projects", "hwid-checker",
                  "systems-help", "ai-reversing", "prompt-lab", "hardware-id", "writeups", "asm", "osdev-kernel"}
 
-NOTICE = ("🔴 **Recording this call for the forum notes.** Gloop turns what you discuss into threads in **{cat}**, "
-          "with credits to whoever said it.\nDon't want to be recorded? React {x} and your voice is dropped (remove it to rejoin).")
-VOICE_ON = "\n🎙️ Say **\"hey Gloop\"** and ask anything, I'll answer in this chat. Tap 🔇 to turn that off."
-VOICE_OFF = "\n🔇 \"Hey Gloop\" is off. Tap 🔇 to turn it back on."
+NOTICE = ("**This call is being recorded for the knowledge base.** Gloop writes up what is discussed in **{cat}**, "
+          "credited to whoever said it.\nTo opt out, react {x} and your audio is dropped. Remove the reaction to rejoin.")
+VOICE_ON = "\nSay \"hey Gloop\" followed by a question and the answer appears in this chat. React 🔇 to turn it off."
+VOICE_OFF = "\n\"Hey Gloop\" is off. React 🔇 to turn it on."
 
 
 def notice_text() -> str:
@@ -125,7 +125,6 @@ class Session:
         self.notice: discord.Message | None = None
         self.rotator: asyncio.Task | None = None
         self.ending = False
-        self.pinged = False   # "Call Pings" sent for this call
 
     def note_people(self):
         for m in self.channel.members:
@@ -243,7 +242,7 @@ async def end_session(s: Session, rejoin: bool = True):
     except Exception:
         log.exception("Writing the notes failed")
         if s.notice:
-            await s.notice.edit(content=f"⚠️ Recording ended ({minutes} min), but writing the notes failed. The transcript is saved on the PC.")
+            await s.notice.edit(content=f"Recording ended ({minutes} min), but writing the notes failed. The transcript is saved on the PC.")
     finally:
         processing[0] -= 1
     if rejoin:
@@ -307,13 +306,16 @@ async def on_ready():
         if owner:
             settings.owner_id = owner.id
     if "views" not in _tasks:
-        bot.add_view(server.RolePicker())  # role buttons keep working after restarts
+        server.VerifyView.handler = verify_click
+        bot.add_view(server.VerifyView())  # the Verify button keeps working after restarts
         _tasks["views"] = True
     await build_server(guild)
     if "releases" not in _tasks:
         _tasks["releases"] = asyncio.create_task(watch_releases())
     if "news" not in _tasks:
         _tasks["news"] = asyncio.create_task(watch_news())
+    if "verify" not in _tasks:
+        _tasks["verify"] = asyncio.create_task(kick_unverified())
     if "phish" not in _tasks:
         _tasks["phish"] = asyncio.create_task(watch_phish())
     for ch in guild.voice_channels:
@@ -339,14 +341,13 @@ async def build_server(guild, report: bool = False) -> str:
                 kb.set_meta("perm_dm_sent", ",".join(missing))
             except discord.DiscordException:
                 pass
-    b = server.Builder(guild, kb)
+    b = server.Builder(guild, kb, library)
     try:
-        CHANNELS.update(await b.build())
-        library.attach(await forum.ensure_layout(guild))
-        library.hwid_channel = CHANNELS.get("tool-releases") or library.hwid_channel
-        for s in forum.SECTION_SLUGS:
-            if not kb.get_meta(f"index:{s}"):
-                await library.refresh_index(s)
+        CHANNELS.update(await b.build(settings.verify_min_age_days, settings.verify_kick_hours))
+        if b.layout:
+            library.attach(dict(b.layout))
+        library.hwid_channel = CHANNELS.get("hwid-checker") or library.hwid_channel
+        await library.refresh_index()
         made = await guard.ensure_automod(guild, CHANNELS.get("mod-log"))
         if made:
             b.made += made
@@ -395,14 +396,14 @@ async def on_raw_audit_log_entry(payload):
 @bot.event
 async def on_message_delete(message):
     if message.guild and message.guild.id == settings.guild_id and not message.author.bot:
-        await audit(f"🗑️ Message by {message.author.mention} deleted in {message.channel.mention}:\n>>> {message.content[:1500] or '(no text)'}"
-                    + "".join(f"\n📎 {a.filename}" for a in message.attachments))
+        await audit(f"Message by {message.author.mention} deleted in {message.channel.mention}:\n>>> {message.content[:1500] or '(no text)'}"
+                    + "".join(f"\n{a.filename}" for a in message.attachments))
 
 
 @bot.event
 async def on_message_edit(before, after):
     if after.guild and after.guild.id == settings.guild_id and not after.author.bot and before.content != after.content:
-        await audit(f"✏️ {after.author.mention} edited in {after.channel.mention} ({after.jump_url}):\n**Before:** {before.content[:800]}\n**After:** {after.content[:800]}")
+        await audit(f"{after.author.mention} edited in {after.channel.mention} ({after.jump_url}):\n**Before:** {before.content[:800]}\n**After:** {after.content[:800]}")
         try:
             await guard.on_message(after)
         except Exception:
@@ -415,13 +416,13 @@ async def on_member_update(before, after):
         return
     added = [r.name for r in after.roles if r not in before.roles]
     removed = [r.name for r in before.roles if r not in after.roles]
-    await audit(f"🎭 {after.mention} roles" + (f" +{', '.join(added)}" if added else "") + (f" -{', '.join(removed)}" if removed else ""))
+    await audit(f"{after.mention} roles" + (f" +{', '.join(added)}" if added else "") + (f" -{', '.join(removed)}" if removed else ""))
 
 
 @bot.event
 async def on_member_ban(guild, user):
     if guild.id == settings.guild_id:
-        await mod_log(f"🔨 **{user}** was banned.")
+        await mod_log(f"**{user}** was banned.")
 
 
 @bot.event
@@ -436,34 +437,66 @@ async def on_member_join(member):
     await guard.on_join(member)
     if guard.raid.active() and member.guild.get_member(member.id) is None:
         return
-    role = discord.utils.get(member.guild.roles, name="Member")
-    if role:
+    await mod_log(f"Join: {member.mention} (account created {member.created_at:%Y-%m-%d}).")
+
+
+_codes: dict[int, str] = {}
+
+
+async def verify_click(interaction):
+    """#verify button: account checks, then a code modal, then the Verified role."""
+    member, guild = interaction.user, interaction.guild
+    role = discord.utils.get(guild.roles, name=server.VERIFIED)
+    if role is None:
+        return await interaction.response.send_message("Verification isn't set up yet. Ask a moderator.", ephemeral=True)
+    if role in getattr(member, "roles", []):
+        return await interaction.response.send_message("You're already verified.", ephemeral=True)
+    why = server.refuse_reason(member, settings.verify_min_age_days, guard.raid.active())
+    if why:
+        await mod_log(f"Verification refused: {member.mention}. {why}")
+        return await interaction.response.send_message(why, ephemeral=True)
+    code = server.new_code()
+    _codes[member.id] = code
+
+    async def passed(i2):
         try:
-            await member.add_roles(role, reason="New member")
+            await member.add_roles(role, reason="Gloop verification")
         except discord.DiscordException:
-            pass
-    gen = CHANNELS.get("general")
-    if gen is not None:
-        roles_ch = CHANNELS.get("roles")
-        await gen.send(server.welcome_member_text(member, getattr(roles_ch, "id", None)), allowed_mentions=discord.AllowedMentions(users=True))
-    await mod_log(f"📥 {member.mention} joined (account made {member.created_at:%Y-%m-%d}).")
+            return await i2.response.send_message("I couldn't give you the role. A moderator has been notified.", ephemeral=True)
+        _codes.pop(member.id, None)
+        score, signals = security.risk(member)
+        await mod_log(f"Verified: {member.mention}" + (f" (risk {score}: {', '.join(signals)})" if score >= 3 else ""))
+        await i2.response.send_message("Verified. Welcome. Start with the knowledge base and `/search`.", ephemeral=True)
+
+    await interaction.response.send_modal(server.CodeModal(code, passed))
+
+
+async def kick_unverified():
+    """Every 30 minutes: remove members who joined after verification went live and never verified."""
+    while True:
+        await asyncio.sleep(1800)
+        hours, since = settings.verify_kick_hours, kb.get_meta("verify_since")
+        guild = bot.get_guild(settings.guild_id)
+        if not hours or not since or guild is None:
+            continue
+        role = discord.utils.get(guild.roles, name=server.VERIFIED)
+        start = datetime.fromisoformat(since)
+        now = discord.utils.utcnow()
+        for m in list(guild.members):
+            if m.bot or role is None or role in m.roles or not m.joined_at or m.joined_at < start:
+                continue
+            if (now - m.joined_at).total_seconds() > hours * 3600:
+                try:
+                    await m.kick(reason=f"Gloop: not verified within {hours} hours")
+                    await mod_log(f"Removed {m} (not verified within {hours} hours).")
+                except discord.DiscordException:
+                    pass
 
 
 @bot.event
 async def on_member_remove(member):
     if member.guild.id == settings.guild_id:
-        await mod_log(f"📤 **{member}** left.")
-
-
-async def ping_call(s: Session):
-    """Second person joined a recorded call: ping 'Call Pings' once in #general."""
-    if s.pinged or len(humans(s.channel)) < 2:
-        return
-    s.pinged = True
-    role = discord.utils.get(s.channel.guild.roles, name="Call Pings")
-    gen = CHANNELS.get("general")
-    if role and gen is not None:
-        await gen.send(f"🎙️ {role.mention} a call is going in {s.channel.mention}. Hop in.", allowed_mentions=discord.AllowedMentions(roles=[role]))
+        await mod_log(f"**{member}** left.")
 
 
 async def watch_news():
@@ -498,7 +531,6 @@ async def on_voice_state_update(member, before, after):
     s = sessions.get(member.guild.id)
     if s and after.channel == s.channel:
         s.people[member.id] = member.display_name
-        await ping_call(s)
     if s and before.channel == s.channel and after.channel != s.channel and not humans(s.channel):
         await end_session(s)
         return
@@ -555,9 +587,17 @@ async def on_thread_create(thread):
     """A member started a forum thread: index it, and for questions suggest existing threads (search before you post)."""
     if thread.guild.id != settings.guild_id or not isinstance(thread.parent, discord.ForumChannel) or thread.owner_id == getattr(bot.user, "id", 0):
         return
-    section = thread.parent.name if thread.parent.name in forum.SECTION_SLUGS else None
-    if section is None:
+    names = [t.name for t in getattr(thread, "applied_tags", []) or []]
+    if thread.parent.name == "help":
+        await asyncio.sleep(2)
+        related = [t for t in kb.search(thread.name, limit=4) if t.discord_id]
+        if related:
+            lines = "\n".join(f"- [{t.label}]({library.link(t.discord_id)})" for t in related)
+            await thread.send(f"These knowledge-base threads may already cover it:\n{lines}", allowed_mentions=discord.AllowedMentions.none())
         return
+    if thread.parent.name != forum.KB_FORUM:
+        return
+    section = next((s.slug for s in forum.SECTIONS if s.name in names), "general")
     await asyncio.sleep(2)  # the starter message arrives just after the thread
     try:
         starter = await thread.fetch_message(thread.id)
@@ -565,14 +605,13 @@ async def on_thread_create(thread):
         author = starter.author.display_name
     except discord.DiscordException:
         text, author = "", "member"
-    names = [t.name for t in getattr(thread, "applied_tags", []) or []]
     prefix = next((n for n in names if n in forum.PREFIXES), "Discussion")
     related = [t for t in kb.search(thread.name, limit=4) if t.discord_id != thread.id]
     kb.add(section, prefix, thread.name, text[:300], text, author, author=author, discord_id=thread.id)
     if prefix in ("Question", "Help", "Request") and related:
         lines = "\n".join(f"- [{t.label}]({library.link(t.discord_id)})" for t in related if t.discord_id)
         if lines:
-            await thread.send(f"🔎 These threads may already cover it:\n{lines}\n-# Gloop · {CREDIT}", allowed_mentions=discord.AllowedMentions.none())
+            await thread.send(f"These threads may already cover it:\n{lines}", allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.event
@@ -633,7 +672,7 @@ async def scan_files(message) -> bool:
             await message.delete()
             names = ", ".join(f"`{a.filename}`" for a in todo)
             wait = "up to 3 minutes" if vt and settings.vt_upload else "a few seconds"
-            placeholder = await message.channel.send(f"🔍 Scanning {names} from {message.author.mention} for malware ({wait}). It comes back here once it's safe.",
+            placeholder = await message.channel.send(f"Scanning {names} from {message.author.mention} ({wait}). The file is posted here once it passes.",
                                                      allowed_mentions=discord.AllowedMentions.none())
         except discord.DiscordException:
             held = False  # can't delete (missing Manage Messages): fall back to scanning in place
@@ -671,8 +710,9 @@ async def scan_files(message) -> bool:
         if note:
             await message.reply(note[:1990], mention_author=False, allowed_mentions=discord.AllowedMentions.none())
         return False
-    ok = "✅ Scanned clean" + (" (local checks + VirusTotal)" if vt else " (local checks)")
-    head = f"📎 **{message.author.display_name}** ({message.author.mention}):\n{message.content}"[:1500]
+    ok = "Scanned clean" + (" (static analysis + VirusTotal)" if vt else " (static analysis)")
+    head = f"**{message.author.display_name}** ({message.author.mention})" + (f"\n{message.content}" if message.content else "")
+    head = head[:1500]
     body = f"{head}\n-# {ok}" + (f"\n{note}" if note else "")
     import io
     await message.channel.send(body[:1990], files=[discord.File(io.BytesIO(d), filename=a.filename, spoiler=a.is_spoiler()) for a, d in files],
@@ -728,7 +768,7 @@ GUILDS = [settings.guild_id] if settings.guild_id else None
 @bot.slash_command(name="search", description="Search every forum thread and call note", guild_ids=GUILDS)
 async def cmd_search(ctx, query: str, section: discord.Option(str, choices=forum.SECTION_SLUGS, required=False) = None,
                      prefix: discord.Option(str, choices=list(forum.PREFIXES), required=False) = None):
-    await ctx.respond(f"🔎 **{query}**\n{library.search_text(query, section, prefix)}"[:2000], allowed_mentions=discord.AllowedMentions.none())
+    await ctx.respond(f"**{query}**\n{library.search_text(query, section, prefix)}"[:2000], allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.slash_command(name="solved", description="Mark this forum thread as solved", guild_ids=GUILDS)
@@ -740,7 +780,7 @@ async def cmd_solved(ctx):
         return await ctx.respond("Only the person who started the thread (or a mod) can mark it solved.", ephemeral=True)
     await forum.set_prefix(ch, "Solved")
     kb.set_solved(ch.id)
-    await ctx.respond("✅ Marked solved.")
+    await ctx.respond("Marked solved.")
 
 
 @bot.slash_command(name="rep", description="Someone's reputation (thanks received on forum posts)", guild_ids=GUILDS)
@@ -754,16 +794,16 @@ async def cmd_rep(ctx, member: discord.Option(discord.Member, required=False) = 
 async def cmd_leaderboard(ctx):
     rows = kb.leaderboard()
     body = "\n".join(f"{i}. **{name}** · {pts} rep" for i, (name, _uid, pts) in enumerate(rows, 1)) or "No rep given yet."
-    await ctx.respond(f"🏆 **Leaderboard**\n{body}", allowed_mentions=discord.AllowedMentions.none())
+    await ctx.respond(f"**Leaderboard**\n{body}", allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.slash_command(name="about", description="About Gloop", guild_ids=GUILDS)
 async def cmd_about(ctx):
     await ctx.respond(
-        f"🧠 **Gloop** · research and notes bot, {CREDIT}.\n"
+        f"**Gloop** · research and notes bot, {CREDIT}.\n"
         f"- Sits in voice calls and turns what you discuss into forum threads in **{forum.CATEGORY}**, with credits.\n"
         "- Tag **@Gloop** or say **\"hey Gloop\"** in a call to ask anything; it searches the forum and the web.\n"
-        "- **/search** everything, **/solved** to close a question, 👍 a post to give rep, **/leaderboard**.\n"
+        "- **/search** everything, **/solved** to close a question, react 👍 on a helpful post to give rep, **/leaderboard**.\n"
         "- Post a HWID Checker export and it gets read automatically.", allowed_mentions=discord.AllowedMentions.none())
 
 
@@ -793,9 +833,7 @@ async def cmd_setup(ctx):
         return await ctx.respond("Admins only.", ephemeral=True)
     await ctx.defer(ephemeral=True)
     report = await build_server(ctx.guild)
-    for s in forum.SECTION_SLUGS:
-        await library.refresh_index(s)
-    await ctx.respond(f"{report}\n{len(library.forums)} Knowledge forums ready.", ephemeral=True)
+    await ctx.respond(report[:1990], ephemeral=True)
 
 
 if __name__ == "__main__":
@@ -827,7 +865,7 @@ async def cmd_lockdown(ctx):
         return await ctx.respond("Staff only.", ephemeral=True)
     await ctx.defer(ephemeral=True)
     await guard.lockdown(ctx.guild, f"manual, by {ctx.author}")
-    await ctx.respond("🔒 Locked down. /security unlock to lift it.", ephemeral=True)
+    await ctx.respond("Locked down. /security unlock to lift it.", ephemeral=True)
 
 
 @sec_cmd.command(name="unlock", description="Lift a raid lockdown")
@@ -838,7 +876,7 @@ async def cmd_unlock(ctx):
     if not guard.raid.locked_until:
         guard.raid.locked_until = 1  # lets unlock() restore invites even after a restart
     await guard.unlock(ctx.guild)
-    await ctx.respond("🔓 Unlocked.", ephemeral=True)
+    await ctx.respond("Unlocked.", ephemeral=True)
 
 
 @sec_cmd.command(name="trust", description="Owner: let a member do admin actions without anti-nuke stepping in")
@@ -848,4 +886,14 @@ async def cmd_trust(ctx, member: discord.Member, trust: bool = True):
     ids = {x for x in (kb.get_meta("trusted", "") or "").split(",") if x}
     (ids.add if trust else ids.discard)(str(member.id))
     kb.set_meta("trusted", ",".join(sorted(ids)))
-    await ctx.respond(f"{'✅ Trusted' if trust else '❎ No longer trusted'}: {member.mention}", ephemeral=True)
+    await ctx.respond(f"{'Trusted' if trust else 'No longer trusted'}: {member.mention}", ephemeral=True)
+
+
+@bot.slash_command(name="teach", description="Add something you know to the knowledge base, credited to you", guild_ids=GUILDS)
+async def cmd_teach(ctx, title: discord.Option(str, max_length=90), content: discord.Option(str, max_length=4000),
+                    section: discord.Option(str, choices=[s.slug for s in forum.SECTIONS], required=False) = "general",
+                    prefix: discord.Option(str, choices=["Contribution", "Tutorial", "Information", "Source"], required=False) = "Contribution"):
+    await ctx.defer(ephemeral=True)
+    topic = {"title": title, "section": section, "prefix": prefix, "summary": content, "speakers": [ctx.author.display_name], "source": "member"}
+    link = await library.write_topic(topic, {ctx.author.display_name: ctx.author.id}, extra_prefixes=(), author=ctx.author.display_name)
+    await ctx.respond(f"Added to the knowledge base: {link}", ephemeral=True)

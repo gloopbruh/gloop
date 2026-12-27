@@ -1,282 +1,214 @@
-"""Builds the whole community server from one blueprint: roles, categories, text chats, announcement channels,
-news, voice rooms, a stage, staff-only channels, permissions, welcome/rules posts and a role picker.
+"""Builds and maintains the server from one blueprint.
 
-Safe to run again and again: it only ADDS what is missing. It never deletes, renames or reorders anything
-a human made. The Knowledge forums are built by forum.ensure_layout.
+Layout is deliberately lean, the way long-running developer communities are set up: a public INFORMATION
+category with rules and verification, and everything else visible only to verified members.
+
+Re-running only adds what is missing. The one exception is the move off the first (oversized) layout:
+channels and roles that Gloop itself created and nobody has used are removed, and knowledge threads from the old
+forums are re-posted into #knowledge-base. Anything a human created or posted in is never deleted.
 """
+import datetime as dt
 import logging
+import random
 import re
 from dataclasses import dataclass, field
 
 import discord
 
-from config import CREDIT, OWNER_HANDLE, OWNER_NAME
+import forum
+from config import CREDIT
 
 log = logging.getLogger("gloop-server")
+
+LAYOUT_VERSION = 2
+VERIFIED = "Verified"
+STAFF = ("Admin", "Moderator")
 
 
 @dataclass(frozen=True)
 class Role:
     name: str
     color: int
-    hoist: bool = False        # shown separately in the member list
-    mentionable: bool = False
-    staff: bool = False
-    topic: bool = False        # self-assign in #roles
-    emoji: str = ""
+    hoist: bool = False
     about: str = ""
 
 
-# Staff and trust roles first (top of the list), then earned levels, then roles people pick themselves.
-# Modeled on Reverse Engineering, Hack The Box, TryHackMe, pwn.college and OSDev servers.
 ROLES = [
-    Role("Admin", 0xE74C3C, hoist=True, staff=True),
-    Role("Moderator", 0xE67E22, hoist=True, staff=True),
-    Role("Mentor", 0x9B59B6, hoist=True, about="Trusted helpers. Can mark help threads solved."),
-    Role("Contributor", 0xF1C40F, hoist=True, about="Earned with write-ups, tools and resources."),
-    Role("Event Host", 0x1ABC9C, about="Runs talks, study halls and CTF nights."),
-    Role("CTF-Team", 0x2ECC71, mentionable=True, about="Unlocks the CTF War Room."),
-    Role("Researcher", 0x1F618D, about="Level 3"),
-    Role("Reverser", 0x2980B9, about="Level 2"),
-    Role("Novice", 0x3498DB, about="Level 1"),
-    Role("Member", 0x95A5A6),
-    Role("Reverse Engineering", 0, mentionable=True, topic=True, emoji="🔍", about="Disassembly, debugging, binaries, protocols"),
-    Role("Malware Analysis", 0, mentionable=True, topic=True, emoji="🦠", about="Analysis and detection, never distribution"),
-    Role("Exploitation", 0, mentionable=True, topic=True, emoji="💥", about="Pwn, exploit dev, CTF binaries"),
-    Role("Hardware", 0, mentionable=True, topic=True, emoji="🔌", about="Chips, firmware, embedded, identification"),
-    Role("Systems", 0, mentionable=True, topic=True, emoji="⚙️", about="C, C++, Rust, assembly, OS internals"),
-    Role("AI Reversing", 0, mentionable=True, topic=True, emoji="🤖", about="LLMs and agents for reading and mapping code"),
-    Role("Game Modding", 0, mentionable=True, topic=True, emoji="🎮", about="Modding and engine internals (no cheat selling)"),
-    Role("News Pings", 0, mentionable=True, topic=True, emoji="📰", about="Pinged for big news"),
-    Role("Event Pings", 0, mentionable=True, topic=True, emoji="📅", about="Pinged for talks and study halls"),
-    Role("CTF Pings", 0, mentionable=True, topic=True, emoji="🚩", about="Pinged when we play a CTF"),
-    Role("Call Pings", 0, mentionable=True, topic=True, emoji="🎙️", about="Pinged when a group call starts"),
+    Role("Admin", 0xC0392B, hoist=True),
+    Role("Moderator", 0x2E86C1, hoist=True),
+    Role("Trusted", 0x8E44AD, hoist=True, about="Long-standing members with a record of quality contributions."),
+    Role(VERIFIED, 0x7F8C8D),
 ]
-TOPIC_ROLES = [r for r in ROLES if r.topic]
-STAFF = ("Admin", "Moderator")
-
-HELP_TAGS = ["Windows", "Linux", "macOS", "Android", "Firmware", "x86", "ARM", "MIPS", "Ghidra", "IDA", "Binja", "Needs-Info", "Solved"]
+OLD_MEMBER_ROLE = "Member"   # first layout's member role; renamed to Verified
 
 
 @dataclass(frozen=True)
 class Chan:
-    name: str                   # display name, emoji prefix allowed
-    kind: str = "text"          # text | news (announcement) | forum | voice | stage
+    name: str
+    kind: str = "text"          # text | news | forum | voice
     topic: str = ""
-    readonly: bool = False      # everyone reads, only staff (and Gloop) post
+    readonly: bool = False      # members read, only staff and Gloop post
     slowmode: int = 0
-    tags: tuple = ()            # forum tags
-    limit: int = 0              # voice user limit
-    only_role: str = ""         # visible only to this role (and staff)
+    tags: tuple = ()
+    unverified_only: bool = False
 
     @property
     def key(self) -> str:
-        """Stable name used in code: the display name without its emoji prefix."""
         return re.sub(r"^[^a-zA-Z0-9]+", "", self.name).strip("-").lower().replace(" ", "-") or self.name
+
+    @property
+    def discord_name(self) -> str:
+        return self.name if self.kind == "voice" else self.name.lower().replace(" ", "-")
 
 
 @dataclass(frozen=True)
 class Category:
     name: str
     channels: list = field(default_factory=list)
+    public: bool = False        # visible before verification
     staff_only: bool = False
 
 
 BLUEPRINT = [
-    Category("📌 Start Here", [
-        Chan("📜-rules", topic="Read before posting.", readonly=True),
-        Chan("👋-welcome", topic="What this server is and how it works.", readonly=True),
-        Chan("📣-announcements", "news", "Server news from the staff.", readonly=True),
-        Chan("🗺️-server-guide", topic="Where everything is, and the best resources to start with.", readonly=True),
-        Chan("🎭-roles", topic="Pick your topics. You only get pinged for what you choose.", readonly=True),
+    Category("INFORMATION", [
+        Chan("rules", topic="Server rules. Read before verifying.", readonly=True),
+        Chan("announcements", "news", "Announcements from the staff.", readonly=True),
+        Chan("verify", topic="Verify here to unlock the server.", readonly=True, unverified_only=True),
+    ], public=True),
+    Category("COMMUNITY", [
+        Chan("general", topic="General discussion. Keep it civil.", slowmode=3),
+        Chan("off-topic", topic="Anything unrelated to development.", slowmode=3),
+        Chan("projects", "forum", "Releases, sources, write-ups and research. One post per project. Credit others.",
+             tags=("Release", "Source", "Research", "Tool", "Work in Progress")),
+        Chan("news", "news", "Research blogs, advisories and tool releases. Posted automatically.", readonly=True),
     ]),
-    Category("📰 News", [
-        Chan("🗞️-security-news", "news", "Automatic: security news and advisories.", readonly=True),
-        Chan("🔬-research-feed", "news", "Automatic: research blogs and write-ups.", readonly=True),
-        Chan("🛠️-tool-releases", "news", "Automatic: Ghidra, IDA, Binary Ninja and other tool releases, plus HWID Checker.", readonly=True),
-        Chan("🚩-ctf-calendar", "news", "Automatic: upcoming CTFs and fresh write-ups from CTFtime.", readonly=True),
-        Chan("💬-news-discussion", topic="Talk about the news here.", slowmode=10),
+    Category("DEVELOPMENT", [
+        Chan("reverse-engineering", topic="Disassembly, debugging, decompilation, protocols, anti-tamper."),
+        Chan("windows-internals", topic="Kernel, drivers, hypervisors, Windows internals."),
+        Chan("hardware", topic="Firmware, devices, identifiers, serials, embedded."),
+        Chan("ai-development", topic="Building with AI models and agents: tooling, pipelines, automation."),
+        Chan("programming", topic="C, C++, C#, Rust, assembly."),
+        Chan("help", "forum", "One post per problem. Include what you tried, the exact error, and your environment.",
+             tags=("Windows", "Kernel", "Hardware", "Reversing", "Programming", "AI", "Needs Info", "Solved")),
+        Chan("hwid-checker", topic="HWID Checker releases. Post an export and Gloop reads it."),
     ]),
-    Category("💬 Community", [
-        Chan("💬-general", topic="Main chat.", slowmode=5),
-        Chan("🙋-introductions", topic="Say hi: what you work on and what you want to learn.", slowmode=21600),
-        Chan("🖼️-showcase", "forum", "Show what you built, reversed or found. Credit others.", tags=("Tool", "Write-up", "Project", "Research")),
-        Chan("💼-careers", "forum", "Jobs, certs, interviews, career questions.", tags=("Question", "Job", "Certification", "Advice")),
-        Chan("🎲-off-topic", topic="Anything that isn't research."),
-        Chan("🤖-bot-commands", topic="Use /search, /rep, /leaderboard and talk to @Gloop here."),
+    Category("VOICE", [
+        Chan("Lounge", "voice"),
+        Chan("Development", "voice"),
+        Chan("Development 2", "voice"),
+        Chan("AFK", "voice"),
     ]),
-    Category("🧠 Reverse Engineering", [
-        Chan("🔍-reversing", topic="Disassembly, debugging, decompilers, file formats, protocols."),
-        Chan("🦠-malware-analysis", topic="Analysis and detection only. No live samples, no distribution. Password-zip samples, defang links."),
-        Chan("💥-exploitation-pwn", topic="Exploit development, pwn, mitigations. Only on systems you own or are allowed to test."),
-        Chan("🎮-game-modding", topic="Modding, engine internals, file formats. No cheat selling, no bypass requests."),
-        Chan("📱-mobile-firmware", topic="Android, iOS, firmware images, bootloaders."),
-    ]),
-    Category("🤖 AI-Assisted Reversing", [
-        Chan("🤖-ai-reversing", topic="LLM workflows, MCP servers for IDA and Ghidra, agents that read code."),
-        Chan("🧪-prompt-lab", "forum", "Share prompts, pipelines and results.", tags=("Prompt", "Pipeline", "MCP", "Results", "Question")),
-    ]),
-    Category("🔌 Hardware", [
-        Chan("🔌-hardware-id", "forum", "Identify chips, boards and devices. Post HWID Checker exports here.", tags=("Chip-ID", "PCB", "UART-JTAG", "Flash-Dump", "HWID", "Solved")),
-        Chan("📟-embedded-iot", topic="Microcontrollers, IoT devices, embedded Linux."),
-        Chan("📡-rf-sdr", topic="Radio, SDR, wireless protocols."),
-    ]),
-    Category("⚙️ Systems Programming", [
-        Chan("⚙️-c-cpp", topic="C and C++."),
-        Chan("🦀-rust", topic="Rust."),
-        Chan("🧩-asm", topic="Assembly: x86, ARM, RISC-V."),
-        Chan("🖥️-osdev-kernel", topic="Operating systems, kernels, drivers, bootloaders."),
-        Chan("🔗-compilers-linkers", topic="Compilers, linkers, loaders, binary formats."),
-    ]),
-    Category("🆘 Help", [
-        Chan("🆘-re-help", "forum", "Reverse engineering help. Include the hash, the tool, and what you tried.", tags=tuple(HELP_TAGS)),
-        Chan("🆘-systems-help", "forum", "Programming and systems help. Include code and the exact error.", tags=tuple(HELP_TAGS)),
-    ]),
-    Category("📚 Study Group", [
-        Chan("📅-schedule", topic="Study halls, talks, CTF weekends.", readonly=True),
-        Chan("✍️-writeups", "forum", "CTF and crackme write-ups. Spoiler-tag anything from a live event.", tags=("CTF", "Crackme", "Malware", "Hardware", "Spoilers")),
-        Chan("📚-resources", "forum", "Books, courses, papers and tools worth keeping. Say why it is good.", tags=("Book", "Course", "Paper", "Tool", "Video")),
-        Chan("🏋️-crackme-of-the-week", topic="New crackme every Monday, reviewed in voice on Sunday."),
-    ]),
-    Category("🔊 Voice", [
-        Chan("🎙️ Study Hall", "voice"),
-        Chan("👥 Pair Reversing 1", "voice", limit=4),
-        Chan("👥 Pair Reversing 2", "voice", limit=4),
-        Chan("🎥 Screen-Share Lab", "voice"),
-        Chan("🎤 Talks", "stage", "Workshops and talks"),
-        Chan("🚩 CTF War Room", "voice", only_role="CTF-Team"),
-        Chan("🎧 Focus Room", "voice"),
-        Chan("💤 AFK", "voice"),
-    ]),
-    Category("🛡️ Staff", [
+    Category("STAFF", [
         Chan("mod-chat", topic="Staff only."),
-        Chan("mod-log", topic="Gloop: AutoMod alerts, scanned files, joins and leaves."),
-        Chan("audit-log", topic="Gloop: message edits and deletes, role and channel changes."),
-        Chan("reports", topic="Member reports."),
-        Chan("🛡️ Staff Room", "voice"),
+        Chan("mod-log", topic="Gloop: security actions, scans, joins, verifications."),
+        Chan("audit-log", topic="Gloop: edits, deletes, role changes."),
+        Chan("Staff", "voice"),
     ], staff_only=True),
 ]
 BY_KEY = {ch.key: ch for cat in BLUEPRINT for ch in cat.channels}
+NO_RECORD = {"AFK", "Staff"}
 
-# Gloop never records these (quiet rooms, staff, AFK).
-NO_RECORD = {"🎧 Focus Room", "💤 AFK", "🛡️ Staff Room"}
+RULES = """# {server}
+A community for developers working in reverse engineering, Windows internals, hardware, and building with AI.
 
-WELCOME = f"""# Welcome
-This is a community for people who take software and hardware apart to understand them: **reverse engineering**, **AI-assisted reversing**, **hardware identification**, **low-level programming** and the tools around them.
+## Rules
+**1. Respect.** No harassment, hate speech, slurs or personal attacks. Argue with the work, not the person.
+**2. No selling, trading or advertising.** No paid services, no "DM me" offers, no shop links, no invites to other servers.
+**3. No malware.** Never post live malicious files or links. Samples for analysis go in a password-protected archive with the password stated. Every upload is scanned before anyone can download it.
+**4. No personal data.** No doxxing, no leaked databases, no unmasked serials or identifiers belonging to anyone else. Mask your own.
+**5. Credit your sources.** Passing off someone else's code, research or release as your own gets you removed.
+**6. Do the work first.** Search the knowledge base and the docs, then ask with what you tried. Low-effort requests are deleted.
+**7. Stay on topic.** Problems go in <#{help}>, releases and write-ups in <#{projects}>, everything else in <#{offtopic}>.
+**8. No begging** for tools, access, roles or invites.
+**9. No NSFW, gore or shock content.** Including names and avatars.
+**10. English in public channels**, so moderators can read it.
+**11. Voice may be recorded** by Gloop to write up the knowledge base. Opt out from the notice it posts.
+**12. Staff have the final say.** Appeal calmly by DM to a moderator.
 
-**How it works**
-1. Read <#{{rules}}> and pick your topics in <#{{roles}}>.
-2. Say hi in <#{{intro}}>.
-3. Stuck? Open a post in <#{{help}}> with a tag. Talk in the research chats, or join a voice room.
-4. Gloop sits in calls and turns what we discuss into threads in **📚 Knowledge**, with credit to whoever said it. Search everything with **/search**.
-5. Ask **@Gloop** anything. It searches our forum first, then the web.
+## Enforcement
+Warnings, timeouts and bans scale with the offense. Scams, malware, doxxing and selling are an immediate ban.
 
-Everything else is mapped in <#{{guide}}>.
+## Getting started
+Verify in <#{verify}>. Then search with `/search`, read <#{kb}>, and tag @Gloop with questions or with something you know.
 
-**Help etiquette** (search first, then ask): say what you tried, show the error or the bytes, post code in code blocks, and mark your thread **/solved** when it is.
+-# {server} · Gloop {credit}"""
 
--# Server and Gloop {CREDIT}."""
-
-RULES = """# Rules
-1. **Be decent.** No harassment, slurs, hate or personal attacks. Disagree with ideas, not people.
-2. **Learning and research only.** No malware distribution, no doxxing, no selling or trading stolen accounts, keys or data, no attacking systems you do not own or have permission to test.
-3. **No piracy or cracked software.** Do not post or request warez, keygens or license bypasses.
-4. **Credit people.** If you post someone else's code, write-up or finding, credit and link them. Passing off others' work as your own gets removed.
-5. **Search before you ask.** Use /search and the Knowledge forums. Ask in the right channel with details.
-6. **Keep it safe.** Defang malicious links (hxxp://), password-protect samples, never post live payloads. Never post your own or anyone's unmasked hardware serials or personal data.
-7. **No spam or self-promo** outside #showcase and #resources. No DM advertising.
-8. **Calls are recorded for notes.** React ❌ on the recording notice to be left out.
-9. **Staff decisions are final.** Talk to a Moderator in DMs if something is wrong.
-
--# Breaking these gets a warning, a timeout or a ban, depending on how bad it is."""
-
-
-GUIDE = """# Server guide
-**📌 Start Here**: rules, announcements, roles.
-**📰 News**: automatic feeds. Security news, research blogs, tool releases, the CTF calendar. Discuss in #news-discussion.
-**💬 Community**: general chat, introductions, #showcase and #careers forums.
-**🧠 Reverse Engineering / 🤖 AI / 🔌 Hardware / ⚙️ Systems**: topic chats. Pick roles to get pinged.
-**🆘 Help**: forums. One post per problem, pick tags, include the hash, tool and what you tried. Mentors mark it Solved.
-**📚 Study Group**: schedule, write-ups, curated resources, crackme of the week.
-**📚 Knowledge**: Gloop's notes from calls, one thread per topic, credited. Search with /search.
-**🔊 Voice**: Study Hall, Pair Reversing (4 max), Screen-Share Lab, Talks (stage), CTF War Room (CTF-Team), Focus Room (never recorded).
-
-**Start with:** Practical Malware Analysis, Ghidra and x64dbg docs, crackmes.one, pwn.college, OALabs on YouTube.
-
-**Security**: every file is scanned for malware, scam links are deleted, and new accounts may need to verify. Never run files from strangers outside a VM."""
-
-SCHEDULE = """# Schedule
-**Weekly**
-- 🎙️ **Study Hall**: co-working in voice, about 2 hours.
-- 🏋️ **Crackme of the Week**: posted Monday, walked through in voice Sunday.
-
-**Every two weeks**
-- 🎤 **Talk**: 30 minutes on stage by a member or guest. Notes land in Knowledge.
-
-**Monthly**
-- 🚩 **CTF Weekend**: we pick one from #ctf-calendar and play in the War Room, write-ups after.
-- 🤖 **AI-RE Lab**: live LLM + Ghidra/IDA session.
-- 🔌 **Hardware Teardown**: identify chips from member photos.
-
-Times are posted as Discord Events. Grab **Event Pings** in #roles."""
-
-
-def roles_text() -> str:
-    lines = ["# Pick your topics", "Tap a button to add or remove a role. Topic roles get pinged for that topic only.", ""]
-    lines += [f"{r.emoji} **{r.name}**: {r.about}" for r in TOPIC_ROLES]
-    return "\n".join(lines)
-
-
-class RolePicker(discord.ui.View):
-    """Persistent buttons in #roles. custom_id = role:<name>, so they keep working after restarts."""
-
-    def __init__(self):
-        super().__init__(timeout=None)
-        for r in TOPIC_ROLES:
-            b = discord.ui.Button(label=r.name, emoji=r.emoji or None, style=discord.ButtonStyle.secondary, custom_id=f"role:{r.name}")
-            b.callback = self._toggle(r.name)
-            self.add_item(b)
-
-    @staticmethod
-    def _toggle(name: str):
-        async def cb(interaction: discord.Interaction):
-            role = discord.utils.get(interaction.guild.roles, name=name)
-            member = interaction.user
-            if role is None:
-                return await interaction.response.send_message("That role is missing. An admin can run /setup.", ephemeral=True)
-            try:
-                if role in member.roles:
-                    await member.remove_roles(role, reason="Role picker")
-                    msg = f"Removed **{name}**."
-                else:
-                    await member.add_roles(role, reason="Role picker")
-                    msg = f"Added **{name}**."
-            except discord.Forbidden:
-                msg = "I can't change roles yet: my role needs to be above the topic roles, with Manage Roles."
-            await interaction.response.send_message(msg, ephemeral=True)
-        return cb
+VERIFY_TEXT = """# Verification
+Press **Verify** and enter the code shown. Verifying means you accept the rules in <#{rules}>.
+Accounts younger than {days} days cannot verify yet. Unverified members are removed after {hours} hours.
+-# Gloop {credit}"""
 
 
 def missing_permissions(me) -> list[str]:
-    """What Gloop needs to build the server."""
     p = me.guild_permissions
     if p.administrator:
         return []
     need = {"Manage Roles": p.manage_roles, "Manage Channels": p.manage_channels, "Manage Threads": p.manage_threads,
-            "Manage Messages": p.manage_messages, "Send Messages": p.send_messages, "Connect": p.connect}
+            "Manage Messages": p.manage_messages, "View Audit Log": p.view_audit_log, "Kick Members": p.kick_members,
+            "Moderate Members": p.moderate_members, "Manage Server": p.manage_guild}
     return [k for k, ok in need.items() if not ok]
 
 
 def invite_url(app_id: int) -> str:
-    """Re-invite link with Administrator, simplest for a bot that builds and runs the server."""
     return f"https://discord.com/oauth2/authorize?client_id={app_id}&scope=bot+applications.commands&permissions=8"
 
 
+# ---------- verification ----------
+CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+
+def new_code(n: int = 5) -> str:
+    return "".join(random.choice(CODE_CHARS) for _ in range(n))
+
+
+def refuse_reason(member, min_age_days: int, raid_active: bool, now=None) -> str | None:
+    """Why this member may not verify right now (None = allowed)."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if raid_active:
+        return "Verification is paused while the server is in lockdown. Try again later."
+    age = (now - member.created_at).days
+    if age < min_age_days:
+        return f"Your account is {age} day(s) old. Accounts must be at least {min_age_days} days old to join. Try again later."
+    return None
+
+
+class VerifyView(discord.ui.View):
+    """Persistent Verify button in #verify. bot.py sets VerifyView.handler."""
+    handler = None
+
+    def __init__(self):
+        super().__init__(timeout=None)
+        b = discord.ui.Button(label="Verify", style=discord.ButtonStyle.success, custom_id="gloop:verify")
+        b.callback = self._click
+        self.add_item(b)
+
+    async def _click(self, interaction):
+        if VerifyView.handler:
+            await VerifyView.handler(interaction)
+
+
+class CodeModal(discord.ui.Modal):
+    def __init__(self, code: str, on_pass):
+        super().__init__(discord.ui.InputText(label=f"Type this code: {code}", min_length=len(code), max_length=len(code)),
+                         title="Verification")
+        self.code, self.on_pass = code, on_pass
+
+    async def callback(self, interaction):
+        if (self.children[0].value or "").strip().upper() == self.code:
+            await self.on_pass(interaction)
+        else:
+            await interaction.response.send_message("Wrong code. Press Verify to try again.", ephemeral=True)
+
+
+# ---------- builder ----------
 class Builder:
-    def __init__(self, guild, kb):
-        self.g, self.kb = guild, kb
+    def __init__(self, guild, kb, library=None):
+        self.g, self.kb, self.library = guild, kb, library
         self.made: list[str] = []
         self.failed: list[str] = []
+        self.removed: list[str] = []
+        self.kept: list[str] = []
+        self.layout: dict = {}
 
     async def _try(self, label: str, coro):
         try:
@@ -288,89 +220,257 @@ class Builder:
             log.warning("setup %s: %s", label, e)
             return None
 
+    # roles
     async def roles(self) -> dict:
         have = {r.name: r for r in self.g.roles}
+        if VERIFIED not in have and OLD_MEMBER_ROLE in have:
+            try:
+                await have[OLD_MEMBER_ROLE].edit(name=VERIFIED, reason="Gloop layout v2")
+                have[VERIFIED] = have.pop(OLD_MEMBER_ROLE)
+                have[VERIFIED].name = VERIFIED
+            except (discord.DiscordException, AttributeError):
+                pass
         for r in ROLES:
-            if r.name not in have:
-                perms = discord.Permissions(administrator=True) if r.name == "Admin" else (
-                    discord.Permissions(kick_members=True, ban_members=True, manage_messages=True, manage_threads=True,
-                                        moderate_members=True, mute_members=True, move_members=True, view_audit_log=True)
-                    if r.name == "Moderator" else discord.Permissions(manage_threads=True) if r.name == "Mentor" else discord.Permissions.none())
-                made = await self._try(f"role {r.name}", self.g.create_role(name=r.name, colour=discord.Colour(r.color), hoist=r.hoist,
-                                                                             mentionable=r.mentionable, permissions=perms, reason="Gloop server setup"))
-                if made:
-                    have[r.name] = made
+            if r.name in have:
+                continue
+            perms = (discord.Permissions(administrator=True) if r.name == "Admin" else
+                     discord.Permissions(kick_members=True, ban_members=True, manage_messages=True, manage_threads=True, moderate_members=True,
+                                         mute_members=True, move_members=True, view_audit_log=True, manage_nicknames=True)
+                     if r.name == "Moderator" else discord.Permissions.none())
+            made = await self._try(f"role {r.name}", self.g.create_role(name=r.name, colour=discord.Colour(r.color), hoist=r.hoist,
+                                                                         mentionable=False, permissions=perms, reason="Gloop server setup"))
+            if made:
+                have[r.name] = made
         return have
 
-    def _overwrites(self, cat: Category, ch: Chan, roles: dict) -> dict:
-        everyone, me = self.g.default_role, self.g.me
-        staff = [roles[n] for n in STAFF if n in roles]
-        ow = {me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_messages=True, connect=True,
-                                              manage_threads=True, manage_channels=True)}
-        if cat.staff_only or ch.only_role:
+    # permissions
+    def _staff(self, roles):
+        return [roles[n] for n in STAFF if n in roles]
+
+    def category_overwrites(self, cat: Category, roles: dict) -> dict:
+        everyone, me, ver = self.g.default_role, self.g.me, roles.get(VERIFIED)
+        ow = {me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_messages=True, manage_threads=True,
+                                              manage_channels=True, connect=True)}
+        if cat.staff_only:
             ow[everyone] = discord.PermissionOverwrite(view_channel=False)
-            for r in staff + ([roles[ch.only_role]] if ch.only_role in roles else []):
-                ow[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True, speak=True)
-        elif ch.readonly:
-            ow[everyone] = discord.PermissionOverwrite(view_channel=True, send_messages=False, add_reactions=True,
+        elif cat.public:
+            ow[everyone] = discord.PermissionOverwrite(view_channel=True, send_messages=False, add_reactions=False,
                                                        create_public_threads=False, send_messages_in_threads=False)
-            for r in staff:
-                ow[r] = discord.PermissionOverwrite(send_messages=True)
+        else:
+            ow[everyone] = discord.PermissionOverwrite(view_channel=False)
+            if ver is not None:
+                ow[ver] = discord.PermissionOverwrite(view_channel=True)
+        for s in self._staff(roles):
+            ow[s] = discord.PermissionOverwrite(view_channel=True, send_messages=True, connect=True)
         return ow
 
+    def overwrites(self, cat: Category, ch: Chan, roles: dict) -> dict:
+        ow = dict(self.category_overwrites(cat, roles))
+        ver = roles.get(VERIFIED)
+        if ch.unverified_only and ver is not None:
+            ow[ver] = discord.PermissionOverwrite(view_channel=False)
+        if ch.readonly and not cat.public and ver is not None:
+            ow[ver] = discord.PermissionOverwrite(view_channel=True, send_messages=False, create_public_threads=False,
+                                                  send_messages_in_threads=False, add_reactions=True)
+        return ow
+
+    def member_overwrites(self, roles: dict) -> dict:
+        return self.category_overwrites(Category("members"), roles)
+
+    # channels
     def _find(self, category, ch: Chan):
-        names = {ch.name, ch.name.lower().replace(" ", "-"), ch.key}
-        pool = list(getattr(category, "channels", []) or []) + list(self.g.channels)
-        return next((x for x in pool if x.name in names), None)
+        names = {ch.discord_name, ch.name, ch.key}
+        here = [x for x in getattr(category, "channels", []) or [] if x.name in names]
+        return here[0] if here else next((x for x in self.g.channels if x.name in names and not isinstance(x, discord.CategoryChannel)), None)
 
     async def _make(self, c, ch: Chan, ow: dict):
         why = "Gloop server setup"
         if ch.kind == "voice":
-            kw = {"user_limit": ch.limit} if ch.limit else {}
-            return await self._try(f"voice {ch.name}", self.g.create_voice_channel(ch.name, category=c, overwrites=ow, reason=why, **kw))
-        if ch.kind == "stage":
-            made = await self._try(f"stage {ch.name}", self.g.create_stage_channel(ch.name, category=c, topic=ch.topic or ch.name, overwrites=ow, reason=why))
-            if made is None:  # stages need a Community server: fall back to a voice room
-                self.failed.pop()
-                made = await self._try(f"voice {ch.name}", self.g.create_voice_channel(ch.name, category=c, overwrites=ow, reason=why))
-            return made
+            return await self._try(f"voice {ch.name}", self.g.create_voice_channel(ch.name, category=c, overwrites=ow, reason=why))
         if ch.kind == "forum":
             tags = [discord.ForumTag(name=t) for t in ch.tags][:20]
-            made = await self._try(f"forum {ch.name}", self.g.create_forum_channel(ch.name, category=c, topic=ch.topic, overwrites=ow,
+            made = await self._try(f"forum {ch.name}", self.g.create_forum_channel(ch.discord_name, category=c, topic=ch.topic, overwrites=ow,
                                                                                    available_tags=tags, reason=why))
-            if made is None:  # forums need a Community server: fall back to a text channel
+            if made is None:  # forums need a Community server: text channel until Community is on
                 self.failed.pop()
-                made = await self._try(f"#{ch.name}", self.g.create_text_channel(ch.name, category=c, overwrites=ow, topic=ch.topic, reason=why))
+                made = await self._try(f"#{ch.name}", self.g.create_text_channel(ch.discord_name, category=c, overwrites=ow, topic=ch.topic, reason=why))
             return made
         kw = {"topic": ch.topic} if ch.topic else {}
-        made = await self._try(f"#{ch.name}", self.g.create_text_channel(ch.name, category=c, overwrites=ow, slowmode_delay=ch.slowmode, reason=why, **kw))
+        made = await self._try(f"#{ch.name}", self.g.create_text_channel(ch.discord_name, category=c, overwrites=ow, slowmode_delay=ch.slowmode,
+                                                                          reason=why, **kw))
         if made is not None and ch.kind == "news":
-            try:  # announcement channel (followable from other servers); needs a Community server
+            try:
                 await made.edit(type=discord.ChannelType.news)
             except discord.DiscordException:
                 pass
         return made
 
-    async def channels(self, roles: dict) -> dict:
+    async def channels(self, roles: dict, repair: bool = False) -> dict:
         out = {}
         for cat in BLUEPRINT:
             c = discord.utils.get(self.g.categories, name=cat.name)
             if c is None:
-                base = {}
-                if cat.staff_only:
-                    base = {self.g.default_role: discord.PermissionOverwrite(view_channel=False), self.g.me: discord.PermissionOverwrite(view_channel=True)}
-                    base.update({roles[n]: discord.PermissionOverwrite(view_channel=True) for n in STAFF if n in roles})
-                c = await self._try(f"category {cat.name}", self.g.create_category(cat.name, overwrites=base, reason="Gloop server setup"))
+                c = await self._try(f"category {cat.name}", self.g.create_category(cat.name, overwrites=self.category_overwrites(cat, roles),
+                                                                                   reason="Gloop server setup"))
                 if c is None:
                     continue
+            elif repair:
+                await self._fix(c, self.category_overwrites(cat, roles), f"category {cat.name}")
+            out[f"cat:{cat.name}"] = c
             for ch in cat.channels:
-                found = self._find(c, ch) or await self._make(c, ch, self._overwrites(cat, ch, roles))
+                found = self._find(c, ch)
+                if found is None:
+                    found = await self._make(c, ch, self.overwrites(cat, ch, roles))
+                elif repair:
+                    await self._fix(found, self.overwrites(cat, ch, roles), ch.name, category=c)
                 if found is not None:
                     out[ch.key] = found
         return out
 
-    async def post_once(self, key: str, channel, content: str, view=None, pin: bool = True):
-        """One bot post per key, edited in place on later runs (no duplicates)."""
+    async def _fix(self, obj, ow: dict, label: str, category=None):
+        try:
+            kw = {"overwrites": ow, "reason": "Gloop layout v2"}
+            if category is not None and getattr(obj, "category", None) != category:
+                kw["category"] = category
+            await obj.edit(**kw)
+        except discord.DiscordException as e:
+            self.failed.append(f"permissions {label} ({e.__class__.__name__})")
+
+    def kb_forum(self):
+        return next((v for k, v in self.layout.items() if k != "hwid"), None)
+
+    async def knowledge(self, roles: dict, repair: bool):
+        ow = self.member_overwrites(roles)
+        try:
+            self.layout = await forum.ensure_layout(self.g, overwrites=ow)
+        except discord.DiscordException as e:
+            self.failed.append(f"knowledge base ({e.__class__.__name__})")
+            return
+        if self.library is not None:
+            self.library.attach(dict(self.layout))
+        if repair and self.kb_forum() is not None:
+            cat = discord.utils.get(self.g.categories, name=forum.CATEGORY)
+            if cat is not None:
+                await self._fix(cat, ow, "category KNOWLEDGE")
+            await self._fix(self.kb_forum(), ow, forum.KB_FORUM)
+
+    # first-layout cleanup
+    def keep_names(self) -> set[str]:
+        names = {cat.name for cat in BLUEPRINT} | {forum.CATEGORY, forum.KB_FORUM}
+        return names | {ch.discord_name for ch in BY_KEY.values()}
+
+    async def _bot_created(self, action) -> set[int]:
+        ids = set()
+        try:
+            async for e in self.g.audit_logs(limit=1000, user=self.g.me, action=action):
+                if getattr(e, "target", None) is not None:
+                    ids.add(e.target.id)
+        except discord.DiscordException as e:
+            self.failed.append(f"read audit log ({e.__class__.__name__})")
+        return ids
+
+    async def _threads(self, ch) -> list:
+        threads = list(getattr(ch, "threads", []) or [])
+        try:
+            threads += [t async for t in ch.archived_threads(limit=200)]
+        except (discord.DiscordException, AttributeError):
+            pass
+        return threads
+
+    async def _human_used(self, ch) -> bool:
+        me = self.g.me.id
+        kind = getattr(ch, "type", None)
+        if kind in (discord.ChannelType.voice, discord.ChannelType.stage_voice):
+            return bool(getattr(ch, "members", []))
+        if kind == discord.ChannelType.forum:
+            return any(t.owner_id != me for t in await self._threads(ch))
+        try:
+            async for m in ch.history(limit=100):
+                if not m.author.bot:
+                    return True
+        except discord.DiscordException:
+            return True
+        return False
+
+    async def _move_knowledge(self, ch):
+        """Re-post Gloop's own knowledge threads from an old forum into #knowledge-base."""
+        if self.library is None or getattr(ch, "type", None) != discord.ChannelType.forum:
+            return
+        for t in await self._threads(ch):
+            rec = self.kb.by_discord(t.id)
+            if rec is not None:
+                try:
+                    await self.library.republish(rec)
+                except Exception as e:
+                    log.warning("republish %s: %s", rec.id, e)
+
+    async def cleanup(self):
+        keep = self.keep_names()
+        created = await self._bot_created(discord.AuditLogAction.channel_create)
+        cats = []
+        for ch in list(self.g.channels):
+            if ch.id not in created or ch.name in keep:
+                continue
+            if getattr(ch, "type", None) == discord.ChannelType.category:
+                cats.append(ch)
+                continue
+            if await self._human_used(ch):
+                self.kept.append(ch.name)
+                continue
+            await self._move_knowledge(ch)
+            try:
+                await ch.delete(reason="Gloop layout v2: unused channel from the first layout")
+                self.removed.append(ch.name)
+            except discord.DiscordException as e:
+                self.failed.append(f"delete {ch.name} ({e.__class__.__name__})")
+        removed_ids = set()
+        for c in cats:
+            if not [x for x in self.g.channels if getattr(x, "category_id", None) == c.id and x.name not in self.removed]:
+                try:
+                    await c.delete(reason="Gloop layout v2: empty category")
+                    self.removed.append(c.name)
+                    removed_ids.add(c.id)
+                except discord.DiscordException:
+                    pass
+            else:
+                self.kept.append(c.name)
+        wanted = {r.name for r in ROLES}
+        made_roles = await self._bot_created(discord.AuditLogAction.role_create)
+        for r in list(self.g.roles):
+            if r.id in made_roles and r.name not in wanted and not getattr(r, "managed", False) and not r.is_default():
+                try:
+                    await r.delete(reason="Gloop layout v2: unused role")
+                    self.removed.append(f"@{r.name}")
+                except discord.DiscordException:
+                    pass
+
+    async def grant_verified(self, roles: dict):
+        """Everyone already here when verification is switched on keeps access."""
+        ver = roles.get(VERIFIED)
+        if ver is None:
+            return
+        for m in list(getattr(self.g, "members", []) or []):
+            if not m.bot and ver not in m.roles:
+                try:
+                    await m.add_roles(ver, reason="Gloop: member before verification was enabled")
+                except discord.DiscordException:
+                    pass
+
+    async def settings(self, chans: dict):
+        kw = {}
+        if getattr(self.g, "verification_level", None) in (None, discord.VerificationLevel.none, discord.VerificationLevel.low):
+            kw["verification_level"] = discord.VerificationLevel.medium
+        if getattr(self.g, "explicit_content_filter", None) != discord.ContentFilter.all_members:
+            kw["explicit_content_filter"] = discord.ContentFilter.all_members
+        if chans.get("afk") is not None and self.g.afk_channel is None:
+            kw.update(afk_channel=chans["afk"], afk_timeout=900)
+        if "COMMUNITY" not in (getattr(self.g, "features", None) or []) and chans.get("rules") is not None and chans.get("mod-chat") is not None:
+            kw.update(community=True, rules_channel=chans["rules"], public_updates_channel=chans["mod-chat"])
+        if kw:
+            await self._try("server settings", self.g.edit(**kw, reason="Gloop server setup"))
+
+    async def post_once(self, key: str, channel, content: str, view=None):
+        """One bot post per key, edited in place on later runs."""
         if channel is None or not hasattr(channel, "send"):
             return
         mid = int(self.kb.get_meta(f"post:{key}", "0") or 0)
@@ -384,52 +484,34 @@ class Builder:
         msg = await self._try(f"post {key}", channel.send(content, view=view, allowed_mentions=discord.AllowedMentions.none()))
         if msg:
             self.kb.set_meta(f"post:{key}", str(msg.id))
-            if pin:
-                try:
-                    await msg.pin()
-                except discord.DiscordException:
-                    pass
 
-    async def settings(self, chans: dict):
-        """Like the big servers: Community on, High verification, scan all media, AFK room. Needs Manage Server."""
-        kw = {}
-        if getattr(self.g, "verification_level", None) not in (discord.VerificationLevel.high, discord.VerificationLevel.highest):
-            kw["verification_level"] = discord.VerificationLevel.high
-        if getattr(self.g, "explicit_content_filter", None) != discord.ContentFilter.all_members:
-            kw["explicit_content_filter"] = discord.ContentFilter.all_members
-        if chans.get("afk") is not None and self.g.afk_channel is None:
-            kw.update(afk_channel=chans["afk"], afk_timeout=900)
-        if "COMMUNITY" not in (getattr(self.g, "features", None) or []) and chans.get("rules") is not None and chans.get("mod-chat") is not None:
-            kw.update(community=True, rules_channel=chans["rules"], public_updates_channel=chans["mod-chat"])
-        if kw:
-            await self._try("server settings", self.g.edit(**kw, reason="Gloop server setup"))
-
-    async def build(self) -> dict:
+    async def build(self, min_age_days: int = 7, kick_hours: int = 24) -> dict:
         roles = await self.roles()
-        chans = await self.channels(roles)
-        before = bool(chans.get("talks")) and getattr(chans["talks"], "kind", None)
+        migrate = int(self.kb.get_meta("layout_version", "0") or 0) < LAYOUT_VERSION
+        chans = await self.channels(roles, repair=migrate)
+        await self.knowledge(roles, repair=migrate)
         await self.settings(chans)
-        if "server settings" in self.made and before != "stage":
-            chans = await self.channels(roles)  # Community just turned on: announcement/forum/stage channels now allowed
-        ids = {k: getattr(chans.get(v), "id", 0) for k, v in (("rules", "rules"), ("roles", "roles"), ("intro", "introductions"),
-                                                               ("help", "re-help"), ("guide", "server-guide"))}
-        await self.post_once("welcome", chans.get("welcome"), WELCOME.format(**ids))
-        await self.post_once("rules", chans.get("rules"), RULES)
-        await self.post_once("guide", chans.get("server-guide"), GUIDE)
-        await self.post_once("roles", chans.get("roles"), roles_text(), view=RolePicker())
-        await self.post_once("schedule", chans.get("schedule"), SCHEDULE)
+        if "server settings" in self.made:
+            chans = await self.channels(roles)   # Community just turned on: forums and announcement channels now allowed
+        if migrate:
+            await self.grant_verified(roles)
+            await self.cleanup()
+            self.kb.set_meta("layout_version", str(LAYOUT_VERSION))
+            self.kb.set_meta("verify_since", dt.datetime.now(dt.timezone.utc).isoformat())
+        ids = {k: getattr(chans.get(v), "id", 0) for k, v in (("help", "help"), ("projects", "projects"), ("offtopic", "off-topic"),
+                                                               ("verify", "verify"), ("rules", "rules"))}
+        ids["kb"] = getattr(self.kb_forum(), "id", 0)
+        await self.post_once("rules", chans.get("rules"), RULES.format(server=self.g.name, credit=CREDIT, **ids))
+        await self.post_once("verify", chans.get("verify"),
+                             VERIFY_TEXT.format(rules=ids["rules"], days=min_age_days, hours=kick_hours or "never", credit=CREDIT), view=VerifyView())
         return chans
 
     def report(self) -> str:
-        done = f"✅ Created {len(self.made)} item(s)." if self.made else "✅ Everything was already in place."
-        bad = ("\n⚠️ Couldn't create: " + ", ".join(self.failed[:10]) + ("…" if len(self.failed) > 10 else "")
-               + "\nGive Gloop's role **Administrator** (or Manage Roles + Manage Channels) and run /setup again.") if self.failed else ""
-        return done + bad
-
-
-def welcome_member_text(member, roles_channel_id: int | None) -> str:
-    where = f"<#{roles_channel_id}>" if roles_channel_id else "#roles"
-    return f"👋 Welcome {member.mention}! Pick your topics in {where}, then say hi. Ask **@Gloop** anything."
-
-
-OWNER_NOTE = f"Built and run by {OWNER_NAME} (@{OWNER_HANDLE})."
+        out = [f"Created {len(self.made)} item(s)." if self.made else "Layout already in place."]
+        if self.removed:
+            out.append(f"Removed {len(self.removed)} unused item(s) from the old layout.")
+        if self.kept:
+            out.append("Kept because people posted in them (delete by hand if unwanted): " + ", ".join(self.kept[:15]))
+        if self.failed:
+            out.append("Failed: " + ", ".join(self.failed[:8]) + ". Give Gloop Administrator, put its role at the top, then run /setup.")
+        return "\n".join(out)

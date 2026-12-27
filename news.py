@@ -15,34 +15,26 @@ log = logging.getLogger("gloop-news")
 class Feed:
     name: str
     url: str
-    channel: str          # security-news | research-feed | tool-releases | ctf-calendar
+    channel: str          # channel key from server.BLUEPRINT
 
 
-# Verified working feeds. Channel keys match server.BLUEPRINT (emoji stripped).
-FEEDS = [
-    Feed("The Hacker News", "https://feeds.feedburner.com/TheHackersNews", "security-news"),
-    Feed("BleepingComputer", "https://www.bleepingcomputer.com/feed/", "security-news"),
-    Feed("Krebs on Security", "https://krebsonsecurity.com/feed/", "security-news"),
-    Feed("SANS ISC", "https://isc.sans.edu/rssfeed.xml", "security-news"),
-    Feed("CISA Advisories", "https://www.cisa.gov/cybersecurity-advisories/all.xml", "security-news"),
-    Feed("Project Zero", "https://googleprojectzero.blogspot.com/feeds/posts/default", "research-feed"),
-    Feed("Check Point Research", "https://research.checkpoint.com/feed/", "research-feed"),
-    Feed("Talos", "https://blog.talosintelligence.com/rss/", "research-feed"),
-    Feed("Zero Day Initiative", "https://www.zerodayinitiative.com/blog?format=rss", "research-feed"),
-    Feed("Unit 42", "https://unit42.paloaltonetworks.com/feed/", "research-feed"),
-    Feed("Trail of Bits", "https://blog.trailofbits.com/feed/", "research-feed"),
-    Feed("Quarkslab", "https://blog.quarkslab.com/feeds/all.rss.xml", "research-feed"),
-    Feed("RET2", "https://blog.ret2.io/feed.xml", "research-feed"),
-    Feed("r/ReverseEngineering", "https://www.reddit.com/r/ReverseEngineering/top/.rss?t=day", "research-feed"),
-    Feed("Lobsters reversing", "https://lobste.rs/t/reversing.rss", "research-feed"),
-    Feed("Hex-Rays", "https://hex-rays.com/blog/rss.xml", "tool-releases"),
-    Feed("Binary Ninja", "https://binary.ninja/feed.xml", "tool-releases"),
-    Feed("Ghidra releases", "https://github.com/NationalSecurityAgency/ghidra/releases.atom", "tool-releases"),
-    Feed("x64dbg releases", "https://github.com/x64dbg/x64dbg/releases.atom", "tool-releases"),
-    Feed("CTFtime upcoming", "https://ctftime.org/event/list/upcoming/rss/", "ctf-calendar"),
-    Feed("CTFtime write-ups", "https://ctftime.org/writeups/rss/", "ctf-calendar"),
-]
-PER_FEED_PER_RUN = 3     # newest few per feed each check, so a new feed never floods the channel
+# Verified working feeds, research-grade only (no general tech news). All post to #news.
+FEEDS = [Feed(n, u, "news") for n, u in [
+    ("Project Zero", "https://googleprojectzero.blogspot.com/feeds/posts/default"),
+    ("Check Point Research", "https://research.checkpoint.com/feed/"),
+    ("Talos", "https://blog.talosintelligence.com/rss/"),
+    ("Zero Day Initiative", "https://www.zerodayinitiative.com/blog?format=rss"),
+    ("Trail of Bits", "https://blog.trailofbits.com/feed/"),
+    ("Quarkslab", "https://blog.quarkslab.com/feeds/all.rss.xml"),
+    ("RET2", "https://blog.ret2.io/feed.xml"),
+    ("Connor McGarr", "https://connormcgarr.github.io/feed.xml"),
+    ("r/ReverseEngineering", "https://www.reddit.com/r/ReverseEngineering/top/.rss?t=day"),
+    ("Hex-Rays", "https://hex-rays.com/blog/rss.xml"),
+    ("Binary Ninja", "https://binary.ninja/feed.xml"),
+    ("Ghidra", "https://github.com/NationalSecurityAgency/ghidra/releases.atom"),
+    ("x64dbg", "https://github.com/x64dbg/x64dbg/releases.atom"),
+]]
+PER_FEED_PER_RUN = 2     # newest few per feed each check, so a new feed never floods the channel
 SEEN_KEEP = 2000
 
 _A = "{http://www.w3.org/2005/Atom}"
@@ -76,7 +68,7 @@ def clean(text: str, n: int = 220) -> str:
 
 def post_text(feed: Feed, item: dict) -> str:
     summary = clean(item.get("summary", ""))
-    return f"📰 **{clean(item['title'], 200)}**\n{summary + chr(10) if summary else ''}{item['link']}\n-# {feed.name}"
+    return f"**{clean(item['title'], 200)}**\n{summary + chr(10) if summary else ''}{item['link']}\n-# {feed.name}"
 
 
 def key(link: str) -> str:

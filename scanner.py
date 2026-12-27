@@ -264,9 +264,9 @@ async def scan(name: str, data: bytes, vt: VirusTotal | None = None, deep: bool 
 
 
 def report(r: Result, author_mention: str, deleted: bool) -> str:
-    head = {"malicious": "🛑 **Malicious file removed**", "risky": "⚠️ **Risky file**", "clean": "✅ File looks clean"}[r.verdict]
+    head = {"malicious": "**Malicious file blocked**", "risky": "**Flagged file**", "clean": "File looks clean"}[r.verdict]
     if r.verdict == "risky" and deleted:
-        head = "⚠️ **Risky file removed** (only allowed in research channels)"
+        head = "**Flagged file blocked** (only allowed in development channels)"
     lines = [f"{head}: `{r.name}` from {author_mention}"]
     lines += [f"- {x}" for x in r.reasons[:6]]
     if r.vt:

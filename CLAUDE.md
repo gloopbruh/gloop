@@ -14,7 +14,8 @@ Discord research and notes bot for a computer science community (reverse enginee
 ## Rules
 - Tests must pass before every push: `python -m pytest -q`.
 - Never commit `.env`, `data/`, `.venv/`.
-- `server.py`: BLUEPRINT is the single source of the server layout. Channel code keys = name without emoji (`Chan.key`). Builder only adds, never deletes or renames. Posts are edited in place (meta `post:<key>`).
+- `server.py`: BLUEPRINT is the single source of the server layout (lean, no emoji, plain wording). Builder only adds; the one-time LAYOUT_VERSION migration removes Gloop-created channels/roles nobody used. Everything except INFORMATION needs the Verified role. Posts are edited in place (meta `post:<key>`).
+- Knowledge base: one forum (`forum.KB_FORUM`) with section + prefix tags. Members add to it via @Gloop (forum_post, Contribution prefix) or /teach.
 - `security.py`: thresholds at the top. Anti-nuke never acts on owner, trusted IDs, or Gloop. `scanner.py`: files are held (deleted, re-posted when clean); risky files are allowed only in research channels; malware gets the poster timed out.
 - `news.py`: FEEDS channel keys must match BLUEPRINT keys.
 - Safety: the bot teaches and explains; it must not produce malware or working ban-evasion / anti-cheat bypass / HWID-spoofing tools (Anthropic usage policy). Keep that rule in `agent.SYSTEM_STATIC`.

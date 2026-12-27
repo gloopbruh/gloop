@@ -1,10 +1,11 @@
 """The forum side, modeled on how UnknownCheats organizes knowledge:
 
-- Narrow subject sections, each a Discord Forum channel under one "Knowledge" category.
-- Every thread carries a typed prefix (forum tag): Discussion, Question, Tutorial, Source, ...
+- One knowledge-base forum. Each thread carries a section tag (Reverse Engineering, Hardware, Development, General)
+  and a typed prefix tag: Discussion, Question, Tutorial, Source, ...
+- Members feed it: tag @Gloop with what you know, or use /teach. Calls are written up into it too.
 - One topic, one living thread: when a topic comes up again it gets an update reply, not a new thread.
 - Every post ends with a credits line (who discussed it) and the bot credit.
-- A pinned "Useful Threads" index per section.
+- One pinned index of the best threads, grouped by section.
 """
 import re
 from dataclasses import dataclass
@@ -14,7 +15,9 @@ import discord
 
 from config import CREDIT
 
-CATEGORY = "📚 Knowledge"
+CATEGORY = "KNOWLEDGE"
+KB_FORUM = "knowledge-base"
+OLD_CATEGORY = "📚 Knowledge"
 HWID_CHANNEL = "hwid-checker"
 
 
@@ -26,22 +29,21 @@ class Section:
 
 
 SECTIONS = [
-    Section("general-reversing", "General Programming & Reversing", "Reverse engineering, debugging, disassembly, binaries, file formats, protocols."),
-    Section("ai-reversing", "Reverse Engineering with AI", "Using AI models and agents to read, decompile, explain and map code and binaries."),
-    Section("hardware-id", "Hardware & Identification", "How hardware is identified: serials, firmware, drivers, device trees, HWID Checker."),
-    Section("languages", "C, C++, C#, Rust & ASM", "Language-specific questions, snippets and sources."),
-    Section("tools-research", "Tools & Research", "Tools, papers, write-ups and forum/search finds worth keeping."),
-    Section("general", "General", "Anything else the group talks about."),
+    Section("reverse-engineering", "Reverse Engineering", "Disassembly, debugging, binaries, protocols, anti-tamper, game internals."),
+    Section("hardware", "Hardware", "Firmware, devices, identifiers, serials, drivers, HWID Checker."),
+    Section("development", "Development", "C, C++, C#, Rust, assembly, kernel, and building with AI."),
+    Section("general", "General", "Anything else worth keeping."),
 ]
+# Old section slugs (first layout) -> new ones. kb.py migrates stored threads with this.
+OLD_SECTIONS = {"general-reversing": "reverse-engineering", "tools-research": "reverse-engineering", "ai-reversing": "development",
+                "languages": "development", "hardware-id": "hardware"}
 SECTION_SLUGS = [s.slug for s in SECTIONS]
 
 # Thread prefixes, as forum tags. Order matters only for display.
-PREFIXES = {
-    "Discussion": "💬", "Question": "❓", "Help": "🆘", "Tutorial": "📘", "Information": "ℹ️",
-    "Source": "💾", "Release": "📦", "Request": "🙋", "Call Notes": "🎙️", "Solved": "✅", "Outdated": "🕸️",
-}
-NOTE_PREFIXES = ["Discussion", "Tutorial", "Information", "Source", "Question"]  # what call notes may be filed as
-FOOTER = f"-# 📝 Notes by Gloop · {CREDIT}"
+PREFIXES = {n: "" for n in ("Discussion", "Question", "Tutorial", "Information", "Source", "Release", "Contribution",
+                             "Call Notes", "Solved", "Outdated")}
+NOTE_PREFIXES = ["Discussion", "Tutorial", "Information", "Source", "Question", "Contribution"]  # what call notes may be filed as
+FOOTER = f"-# Gloop · {CREDIT}"
 MAX_TITLE = 100
 MAX_MSG = 1950
 
@@ -65,8 +67,10 @@ def _bullets(items) -> str:
     return "\n".join(f"- {str(i).strip()}" for i in items or [] if str(i).strip())
 
 
-def credits_line(speakers: list[str], mentions: dict[str, int], day: str) -> str:
+def credits_line(speakers: list[str], mentions: dict[str, int], day: str, source: str = "call") -> str:
     who = [f"<@{mentions[s]}>" if s in mentions else s for s in speakers if s]
+    if source != "call":
+        return f"Contributed by {', '.join(who)} on {day}." if who else f"Added {day}."
     return f"Discussed by {', '.join(who)} in the {day} call." if who else f"From the {day} call."
 
 
@@ -75,7 +79,7 @@ def render_topic(topic: dict, day: str, mentions: dict[str, int] | None = None, 
     mentions = mentions or {}
     parts = []
     if update:
-        parts.append(f"## 🔁 Update · {day}")
+        parts.append(f"## Update, {day}")
     if topic.get("summary"):
         parts.append(f"**Summary**\n{topic['summary'].strip()}")
     if topic.get("key_points"):
@@ -94,7 +98,7 @@ def render_topic(topic: dict, day: str, mentions: dict[str, int] | None = None, 
         parts.append(f"**Action items**\n{_bullets(items)}")
     if topic.get("resources"):
         parts.append(f"**Resources**\n{_bullets(topic['resources'])}")
-    parts.append(f"**Credits**\n{credits_line(topic.get('speakers') or [], mentions, day)}\n{FOOTER}")
+    parts.append(f"**Credits**\n{credits_line(topic.get('speakers') or [], mentions, day, topic.get('source', 'call'))}\n{FOOTER}")
     return pack(parts)
 
 
@@ -147,23 +151,32 @@ def tag_map(forum) -> dict[str, object]:
     return {t.name: t for t in getattr(forum, "available_tags", []) or []}
 
 
-async def ensure_layout(guild) -> dict[str, object]:
-    """Create the Knowledge category and one forum per section (with prefix tags) if missing.
-    Returns {section_slug: ForumChannel} (+ "hwid" if an old #hwid-checker exists). Needs Manage Channels."""
-    out = {}
+def section_tag(slug: str) -> str:
+    return section_of(slug).name
+
+
+async def ensure_layout(guild, overwrites: dict | None = None) -> dict[str, object]:
+    """Create the KNOWLEDGE category and the knowledge-base forum (section + prefix tags) if missing.
+    Returns {section_slug: the forum} for every section (+ "hwid" if #hwid-checker exists). Needs Manage Channels."""
     cat = discord.utils.get(guild.categories, name=CATEGORY)
     if cat is None:
-        cat = await guild.create_category(CATEGORY, reason="Gloop knowledge layout")
-    wanted = [discord.ForumTag(name=n, emoji=e) for n, e in PREFIXES.items()]
-    for s in SECTIONS:
-        forum = discord.utils.get(getattr(guild, "forum_channels", []) or [], name=s.slug)
-        if forum is None:
-            forum = await guild.create_forum_channel(s.slug, category=cat, topic=f"{s.name}: {s.about}", reason="Gloop knowledge layout")
-        missing = [t for t in wanted if t.name not in tag_map(forum)]
-        if missing:
-            await forum.edit(available_tags=list(getattr(forum, "available_tags", []) or []) + missing)
-        out[s.slug] = forum
-    hw = discord.utils.get(guild.text_channels, name=HWID_CHANNEL)  # older setups; releases now go to #releases
+        old = discord.utils.get(guild.categories, name=OLD_CATEGORY)
+        if old is not None:  # first layout: rename instead of making a second category
+            await old.edit(name=CATEGORY, reason="Gloop knowledge layout")
+            cat = old
+        else:
+            cat = await guild.create_category(CATEGORY, overwrites=overwrites or {}, reason="Gloop knowledge layout")
+    wanted = [discord.ForumTag(name=n) for n in [s.name for s in SECTIONS] + list(PREFIXES)]
+    kb = discord.utils.get(getattr(guild, "forum_channels", []) or [], name=KB_FORUM)
+    if kb is None:
+        kb = await guild.create_forum_channel(KB_FORUM, category=cat, overwrites=overwrites or {}, reason="Gloop knowledge layout",
+                                              topic="The community knowledge base. Tag @Gloop with something you know, or use /teach, "
+                                                    "and it is written up here with credit to you. Search with /search.")
+    missing = [t for t in wanted if t.name not in tag_map(kb)]
+    if missing:
+        await kb.edit(available_tags=(list(getattr(kb, "available_tags", []) or []) + missing)[:20])
+    out = {s.slug: kb for s in SECTIONS}
+    hw = discord.utils.get(guild.text_channels, name=HWID_CHANNEL)
     if hw is not None:
         out["hwid"] = hw
     return out
@@ -199,20 +212,16 @@ async def set_prefix(thread, add: str, remove: tuple[str, ...] = ()):
     await thread.edit(applied_tags=current[:5])
 
 
-def index_text(section: Section, threads: list, guild_id: int) -> str:
-    """The pinned 'Useful Threads' post for one section."""
-    lines = [f"# 📌 Useful Threads · {section.name}", section.about, ""]
-    by_prefix: dict[str, list] = {}
-    for t in threads:
-        if t.discord_id and t.prefix not in ("Question", "Help", "Request"):
-            by_prefix.setdefault(t.prefix, []).append(t)
-    for prefix in ("Tutorial", "Source", "Information", "Release", "Discussion"):
-        items = by_prefix.get(prefix) or []
+def index_text(threads: list, guild_id: int) -> str:
+    """The pinned index of the knowledge base: best threads per section."""
+    lines = ["# Index", "The most useful threads in the knowledge base. Search everything with /search.", ""]
+    for sec in SECTIONS:
+        items = [t for t in threads if t.discord_id and t.section == sec.slug and t.prefix not in ("Question", "Outdated")]
         if items:
-            lines.append(f"**{PREFIXES.get(prefix, '')} {prefix}**")
-            lines += [f"- [{t.title}](https://discord.com/channels/{guild_id}/{t.discord_id})" for t in items[:10]]
+            lines.append(f"**{sec.name}**")
+            lines += [f"- [{t.prefix}] [{t.title}](https://discord.com/channels/{guild_id}/{t.discord_id})" for t in items[:8]]
             lines.append("")
     if len(lines) == 3:
-        lines.append("Nothing here yet. Talk about it in a call and Gloop will write it up.")
-    lines.append(f"-# Updated {datetime.now():%Y-%m-%d} · Search everything with /search · {CREDIT}")
+        lines.append("Nothing here yet. Tag @Gloop with something you know, or use /teach.")
+    lines.append(f"-# Updated {datetime.now():%Y-%m-%d} · {CREDIT}")
     return "\n".join(lines)[:MAX_MSG]

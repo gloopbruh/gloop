@@ -333,7 +333,7 @@ class Guard:
         if hits:
             await self._purge(message.guild, hits)
             await self._timeout(m, SPAM_TIMEOUT, "Same message in many channels (hacked account?)")
-            await self.modlog(f"🚨 {m.mention} posted the same message in {len({c for c, _ in hits})} channels: timed out 1h, {len(hits)} messages deleted. Looks like a hacked account.")
+            await self.modlog(f"{m.mention} posted the same message in {len({c for c, _ in hits})} channels: timed out 1h, {len(hits)} messages deleted. Looks like a hacked account.")
             await self._dm(m, "Your account posted the same message in many channels, which usually means it was hacked. "
                               "Change your password, turn on 2FA, and log out other sessions. A mod will remove the timeout once you're safe.")
             return True
@@ -346,9 +346,9 @@ class Guard:
             pass
         if timeout:
             await self._timeout(message.author, timeout, reasons[0])
-        await message.channel.send(f"🛡️ Removed a message from {message.author.mention}: {reasons[0]}.", delete_after=15,
+        await message.channel.send(f"Removed a message from {message.author.mention}: {reasons[0]}.", delete_after=15,
                                    allowed_mentions=discord.AllowedMentions.none())
-        await self.modlog(f"🛡️ Deleted message by {message.author.mention} in {message.channel.mention}: " + "; ".join(reasons)
+        await self.modlog(f"Deleted message by {message.author.mention} in {message.channel.mention}: " + "; ".join(reasons)
                           + (f" (timed out {int(timeout.total_seconds() // 60)} min)" if timeout else "")
                           + f"\n```{discord.utils.escape_markdown(message.content[:300]).replace('http', 'hxxp')}```")
 
@@ -379,12 +379,12 @@ class Guard:
             if (dt.datetime.now(dt.timezone.utc) - member.created_at).days < RAID_KICK_AGE_DAYS:
                 try:
                     await member.kick(reason="Gloop: joined during a raid with a new account")
-                    await self.modlog(f"🚪 Kicked {member} (new account, raid lockdown).")
+                    await self.modlog(f"Kicked {member} (new account, raid lockdown).")
                 except discord.DiscordException:
                     pass
                 return
         if score >= 3:
-            await self.modlog(f"⚠️ Risky join {member.mention}: score {score} ({', '.join(why)}).")
+            await self.modlog(f"Risky join {member.mention}: score {score} ({', '.join(why)}).")
         if self.raid.join():
             await self.lockdown(member.guild, "join spike")
 
@@ -404,7 +404,7 @@ class Guard:
                 done.append("verification set to phone-verified")
             except discord.DiscordException:
                 pass
-        await self.modlog(f"🚨 **RAID LOCKDOWN** ({why}): {', '.join(done) or 'could not change settings'}. "
+        await self.modlog(f"**RAID LOCKDOWN** ({why}): {', '.join(done) or 'could not change settings'}. "
                           f"New accounts joining now get kicked. Auto-unlocks after 30 quiet minutes, or use /unlock.")
         asyncio.create_task(self._auto_unlock(guild))
 
@@ -430,7 +430,7 @@ class Guard:
             except discord.DiscordException:
                 pass
             self.saved_verification = None
-        await self.modlog("✅ Raid lockdown lifted.")
+        await self.modlog("Raid lockdown lifted.")
 
     # --- anti-nuke ---
     async def on_audit(self, payload):
@@ -468,7 +468,7 @@ class Guard:
         else:
             steps.append("could NOT strip roles (their role is above Gloop's: move Gloop's role to the top)")
         what = f"{action.replace('_', ' ')}" + (f" granting {', '.join(grant)}" if grant else "")
-        msg = f"☢️ **Anti-nuke**: <@{uid}> triggered on {what}. Actions: {', '.join(steps) or 'none possible'}."
+        msg = f"**Anti-nuke**: <@{uid}> triggered on {what}. Actions: {', '.join(steps) or 'none possible'}."
         await self.modlog(msg)
         owner = guild.owner or (guild.get_member(self.s.owner_id) if self.s.owner_id else None)
         if owner:

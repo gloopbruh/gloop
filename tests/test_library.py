@@ -28,7 +28,7 @@ class FakeThread:
 class FakeForum:
     def __init__(self, name):
         self.name, self.threads, self.guild = name, {}, NS()
-        self.available_tags = [NS(name=n) for n in ("Tutorial", "Discussion", "Call Notes", "Information")]
+        self.available_tags = [NS(name=n) for n in ("Development", "Tutorial", "Discussion", "Call Notes", "Information")]
 
     async def create_thread(self, name, content, applied_tags=(), **kw):
         t = FakeThread(100 + len(self.threads), name, content)
@@ -40,24 +40,25 @@ class FakeForum:
         return self.threads.get(tid)
 
 
-TOPIC = {"title": "Ghidra + LLM renaming", "section": "ai-reversing", "prefix": "Tutorial", "continues": None,
+TOPIC = {"title": "Ghidra + LLM renaming", "section": "development", "prefix": "Tutorial", "continues": None,
          "summary": "How to rename functions with a model.", "key_points": ["export C"], "speakers": ["zero"]}
 
 
 def setup(tmp_path):
     lib = Library(KB(tmp_path / "g.db", tmp_path / "n"), guild_id=9)
-    lib.attach({"ai-reversing": FakeForum("ai-reversing"), "general": FakeForum("general"), "hwid": NS(name="hwid-checker")})
+    kbf = FakeForum("knowledge-base")
+    lib.attach({**{s: kbf for s in ("reverse-engineering", "hardware", "development", "general")}, "hwid": NS(name="hwid-checker")})
     return lib
 
 
 def test_new_topic_becomes_a_tagged_thread_indexed_and_searchable(tmp_path):
     lib = setup(tmp_path)
     link = asyncio.run(lib.write_topic(TOPIC, {"zero": 5}, "2026-12-27"))
-    f = lib.forums["ai-reversing"]
-    post = next(t for t in f.threads.values() if not t.name.startswith("📌"))
-    assert post.name == "[Tutorial] Ghidra + LLM renaming" and post.tags == ["Tutorial", "Call Notes"]
+    f = lib.forums["development"]
+    post = next(t for t in f.threads.values() if t.name != "Index")
+    assert post.name == "[Tutorial] Ghidra + LLM renaming" and post.tags == ["Development", "Tutorial", "Call Notes"]   # section tag + prefix
     assert link == f"https://discord.com/channels/9/{post.id}" and "<@5>" in post.sent[0]
-    index = next(t for t in f.threads.values() if t.name.startswith("📌"))
+    index = next(t for t in f.threads.values() if t.name == "Index")
     assert "Ghidra + LLM renaming" in index.sent[0] and index.edited == {"pinned": True}
     assert lib.kb.search("ghidra")[0].discord_id == post.id
     assert lib.hwid_channel.name == "hwid-checker"
@@ -69,9 +70,9 @@ def test_topic_that_continues_a_thread_is_posted_as_an_update(tmp_path):
     rec = lib.kb.search("ghidra")[0]
     again = dict(TOPIC, continues=rec.id, summary="Now with batch mode.", speakers=["nyx"])
     asyncio.run(lib.write_topic(again, {}, "2026-12-28"))
-    thread = lib.forums["ai-reversing"].threads[rec.discord_id]
-    assert any("🔁 Update · 2026-12-28" in m for m in thread.sent)
-    assert len([t for t in lib.forums["ai-reversing"].threads.values() if not t.name.startswith("📌")]) == 1
+    thread = lib.forums["development"].threads[rec.discord_id]
+    assert any("## Update, 2026-12-28" in m for m in thread.sent)
+    assert len([t for t in lib.forums["development"].threads.values() if t.name != "Index"]) == 1
     assert lib.kb.get(rec.id).speakers == "nyx, zero"
 
 
